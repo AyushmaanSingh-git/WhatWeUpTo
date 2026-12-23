@@ -12,7 +12,8 @@ import AppKit
 final class AppState {
     var report = AnalysisReport()
     var config = LLMConfig()
-    var whatsappStatus: WhatsAppContainerStatus = .notFound(expectedPath: WhatsAppDesktopReader.defaultDatabaseURL.path)
+    var whatsappStatus: WhatsAppContainerStatus = .needsFolderAccess(suggestedDirectory: WhatsAppDesktopReader.defaultContainerFolderURL.path)
+    var grantedFolderPath: String?
     var officialDraft = ""
     var unofficialDraft = ""
     var isSyncing = false
@@ -24,8 +25,12 @@ final class AppState {
     private let store = WorkspaceStore()
     private var server: WhatWeUptoHTTPServer?
     private var syncTimerTask: Task<Void, Never>?
+    private var grantedFolderURL: URL?
+    private var isAccessingGrantedFolder = false
+    private let bookmarkDefaultsKey = "whatweupto.whatsappFolderBookmark"
 
     init() {
+        restoreSavedFolderBookmark()
         Task {
             await refresh()
             startAutoSyncLoop()
@@ -37,10 +42,10 @@ final class AppState {
     var isAppleLocalAvailable: Bool { LLMExtractor.isAppleLocalAvailable }
 
     func refresh() async {
-        whatsappStatus = await store.whatsappContainerStatus()
+        whatsappStatus = await store.whatsappContainerStatus(folderURL: grantedFolderURL)
         _ = await store.scanInboxIfNeeded()
         if whatsappStatus.isReady {
-            _ = await store.refreshWhatsAppGroups()
+            _ = await store.refreshWhatsAppGroups(folderURL: grantedFolderURL)
         }
         report = await store.currentReport()
         config = await store.currentConfig()
@@ -51,9 +56,9 @@ final class AppState {
         isSyncing = true
         defer { isSyncing = false }
 
-        whatsappStatus = await store.whatsappContainerStatus()
+        whatsappStatus = await store.whatsappContainerStatus(folderURL: grantedFolderURL)
         let inboxHit = await store.scanInboxIfNeeded()
-        let desktopHit = await store.syncFromWhatsAppDesktop()
+        let desktopHit = await store.syncFromWhatsAppDesktop(folderURL: grantedFolderURL)
         report = await store.currentReport()
         config = await store.currentConfig()
 
@@ -126,12 +131,37 @@ final class AppState {
         }
     }
 
-    func openFullDiskAccessSettings() {
+    /// Prompts the user to grant read-only access ONLY to the specific WhatsApp data folder
+    /// via macOS Security-Scoped Bookmarks (no Full Disk Access required).
+    func chooseWhatsAppFolder() {
         #if canImport(AppKit)
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-            NSWorkspace.shared.open(url)
-        }
+        let panel = NSOpenPanel()
+        panel.title = "Select WhatsApp Folder"
+        panel.message = "Grant read-only access only to the WhatsApp folder (no Full Disk Access needed)."
+        panel.prompt = "Grant Folder Access"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        panel.directoryURL = realHomeDirectory()
+            .appendingPathComponent("Library/Group Containers/group.net.whatsapp.WhatsApp.shared", isDirectory: true)
+
+        guard panel.runModal() == .OK, let selectedURL = panel.url else { return }
+        saveFolderBookmark(for: selectedURL)
+        Task { await refresh() }
         #endif
+    }
+
+    func revokeWhatsAppFolder() {
+        if isAccessingGrantedFolder, let grantedFolderURL {
+            grantedFolderURL.stopAccessingSecurityScopedResource()
+        }
+        isAccessingGrantedFolder = false
+        grantedFolderURL = nil
+        grantedFolderPath = nil
+        UserDefaults.standard.removeObject(forKey: bookmarkDefaultsKey)
+        statusMessage = "Folder access revoked"
+        Task { await refresh() }
     }
 
     func toggleServer() {
@@ -153,6 +183,52 @@ final class AppState {
                 statusMessage = "Server error: \(error.localizedDescription)"
             }
         }
+    }
+
+    private func saveFolderBookmark(for url: URL) {
+        if isAccessingGrantedFolder, let oldURL = grantedFolderURL {
+            oldURL.stopAccessingSecurityScopedResource()
+            isAccessingGrantedFolder = false
+        }
+
+        if let data = try? url.bookmarkData(
+            options: [.withSecurityScope, .securityScopeAllowOnlyReadAccess],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        ) {
+            UserDefaults.standard.set(data, forKey: bookmarkDefaultsKey)
+        }
+
+        isAccessingGrantedFolder = url.startAccessingSecurityScopedResource()
+        grantedFolderURL = url
+        grantedFolderPath = url.path
+        statusMessage = "Authorized folder: \(url.lastPathComponent)"
+    }
+
+    private func restoreSavedFolderBookmark() {
+        guard let data = UserDefaults.standard.data(forKey: bookmarkDefaultsKey) else { return }
+        var isStale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: data,
+            options: [.withSecurityScope],
+            relativeTo: nil,
+            bookmarkDataIsStale: &isStale
+        ) else { return }
+
+        if isStale {
+            saveFolderBookmark(for: url)
+        } else {
+            isAccessingGrantedFolder = url.startAccessingSecurityScopedResource()
+            grantedFolderURL = url
+            grantedFolderPath = url.path
+        }
+    }
+
+    private func realHomeDirectory() -> URL {
+        if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
+            return URL(fileURLWithPath: String(cString: dir), isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
     }
 
     private func startAutoSyncLoop() {

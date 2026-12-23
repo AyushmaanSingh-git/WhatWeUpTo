@@ -324,14 +324,26 @@ struct SetupSheetView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("WhatsApp Automated Connection") {
+                Section("WhatsApp Automated Connection (Folder-Only Access)") {
                     Text(state.whatsappStatus.summaryText)
                         .font(.caption)
                         .foregroundStyle(state.whatsappStatus.isReady ? .green : .orange)
 
-                    if case .needsFullDiskAccess = state.whatsappStatus {
-                        Button("Open Full Disk Access Settings") {
-                            state.openFullDiskAccessSettings()
+                    if let granted = state.grantedFolderPath {
+                        LabeledContent("Authorized Folder", value: granted)
+                            .font(.caption)
+                    }
+
+                    HStack {
+                        Button(state.grantedFolderPath == nil ? "Select WhatsApp Folder…" : "Change WhatsApp Folder…") {
+                            state.chooseWhatsAppFolder()
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        if state.grantedFolderPath != nil {
+                            Button("Revoke Access", role: .destructive) {
+                                state.revokeWhatsAppFolder()
+                            }
                         }
                     }
 

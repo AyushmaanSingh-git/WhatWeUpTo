@@ -56,14 +56,14 @@ public actor WorkspaceStore {
         saveConfig()
     }
 
-    public func whatsappContainerStatus(databaseURL: URL = WhatsAppDesktopReader.defaultDatabaseURL) -> WhatsAppContainerStatus {
-        desktopReader.checkStatus(databaseURL: databaseURL)
+    public func whatsappContainerStatus(folderURL: URL? = nil) -> WhatsAppContainerStatus {
+        desktopReader.checkStatus(folderURL: folderURL)
     }
 
     /// Discovers WhatsApp Desktop groups and merges newly seen ones into `llmConfig.monitoredGroups`.
     @discardableResult
-    public func refreshWhatsAppGroups(databaseURL: URL = WhatsAppDesktopReader.defaultDatabaseURL) -> [MonitoredGroup] {
-        let discovered = desktopReader.listGroupChats(databaseURL: databaseURL)
+    public func refreshWhatsAppGroups(folderURL: URL? = nil) -> [MonitoredGroup] {
+        let discovered = desktopReader.listGroupChats(folderURL: folderURL)
         guard !discovered.isEmpty else { return llmConfig.monitoredGroups }
 
         var existingByID = Dictionary(uniqueKeysWithValues: llmConfig.monitoredGroups.map { ($0.id, $0) })
@@ -91,22 +91,22 @@ public actor WorkspaceStore {
         return report
     }
 
-    /// Automatically pulls ONLY messages newer than `max(trackingStartedAt, lastAutoSyncAt)` from WhatsApp Desktop.
+    /// Automatically pulls ONLY messages newer than `max(trackingStartedAt, lastAutoSyncAt)` from the user-authorized WhatsApp folder.
     /// Never removes unseen checklist items!
     @discardableResult
-    public func syncFromWhatsAppDesktop(databaseURL: URL = WhatsAppDesktopReader.defaultDatabaseURL) async -> Bool {
-        guard desktopReader.checkStatus(databaseURL: databaseURL).isReady else {
+    public func syncFromWhatsAppDesktop(folderURL: URL? = nil) async -> Bool {
+        guard desktopReader.checkStatus(folderURL: folderURL).isReady else {
             return false
         }
 
         if llmConfig.monitoredGroups.isEmpty {
-            _ = refreshWhatsAppGroups(databaseURL: databaseURL)
+            _ = refreshWhatsAppGroups(folderURL: folderURL)
         }
         let cutoff = max(report.trackingStartedAt, report.lastAutoSyncAt ?? report.trackingStartedAt)
         let messages = desktopReader.fetchMessages(
             since: cutoff,
             monitoredGroups: llmConfig.monitoredGroups,
-            databaseURL: databaseURL
+            folderURL: folderURL
         )
 
         report.lastAutoSyncAt = Date()

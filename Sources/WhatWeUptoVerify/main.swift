@@ -152,7 +152,7 @@ struct WhatWeUptoVerify {
         _ = await store.resetBaselineToNow(clearExistingItems: true)
 
         // Note: `baseline` above is within milliseconds of `resetBaselineToNow`, while oldTs is -3600s and newTs is +120s
-        let synced = await store.syncFromWhatsAppDesktop(databaseURL: dbURL)
+        let synced = await store.syncFromWhatsAppDesktop(folderURL: dbURL)
         assertTrue(synced, "Expected SQLite sync to ingest new messages")
 
         let report = await store.currentReport()

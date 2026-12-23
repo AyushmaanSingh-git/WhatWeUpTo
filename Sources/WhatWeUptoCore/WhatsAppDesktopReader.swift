@@ -3,7 +3,7 @@ import SQLite3
 
 public enum WhatsAppContainerStatus: Sendable, Equatable {
     case ready(databasePath: String)
-    case needsFullDiskAccess(expectedPath: String)
+    case needsFolderAccess(suggestedDirectory: String)
     case notFound(expectedPath: String)
 
     public var isReady: Bool {
@@ -14,11 +14,11 @@ public enum WhatsAppContainerStatus: Sendable, Equatable {
     public var summaryText: String {
         switch self {
         case .ready(let path):
-            return "Connected to WhatsApp Desktop (\(path))"
-        case .needsFullDiskAccess:
-            return "Grant Full Disk Access to WhatWeUpTo! in System Settings -> Privacy & Security to auto-read WhatsApp groups."
+            return "Connected (folder-only access): \(path)"
+        case .needsFolderAccess:
+            return "Grant access to only the WhatsApp folder (no Full Disk Access needed)."
         case .notFound:
-            return "WhatsApp Desktop database not found yet. Open WhatsApp Desktop on Mac or use the Inbox folder / .txt import."
+            return "Select the WhatsApp data folder containing ChatStorage.sqlite, or use .txt import."
         }
     }
 }
@@ -26,35 +26,49 @@ public enum WhatsAppContainerStatus: Sendable, Equatable {
 public struct WhatsAppDesktopReader: Sendable {
     public init() {}
 
-    public static var defaultDatabaseURL: URL {
+    public static var defaultContainerFolderURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite")
+            .appendingPathComponent("Library/Group Containers/group.net.whatsapp.WhatsApp.shared", isDirectory: true)
     }
 
-    public func checkStatus(databaseURL: URL = WhatsAppDesktopReader.defaultDatabaseURL) -> WhatsAppContainerStatus {
-        let path = databaseURL.path
-        let containerDir = databaseURL.deletingLastPathComponent().path
+    public static var defaultDatabaseURL: URL {
+        defaultContainerFolderURL.appendingPathComponent("ChatStorage.sqlite")
+    }
+
+    public static func databaseURL(forFolderOrFile url: URL) -> URL {
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+            return url.appendingPathComponent("ChatStorage.sqlite")
+        }
+        if url.lastPathComponent.lowercased().hasSuffix(".sqlite") {
+            return url
+        }
+        return url.appendingPathComponent("ChatStorage.sqlite")
+    }
+
+    public func checkStatus(folderURL: URL? = nil) -> WhatsAppContainerStatus {
+        let targetFolder = folderURL ?? WhatsAppDesktopReader.defaultContainerFolderURL
+        let dbURL = WhatsAppDesktopReader.databaseURL(forFolderOrFile: targetFolder)
+        let path = dbURL.path
 
         if FileManager.default.isReadableFile(atPath: path) {
             return .ready(databasePath: path)
         }
 
-        // Check if container directory exists (even if unreadable without Full Disk Access)
-        var isDir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: containerDir, isDirectory: &isDir) {
-            return .needsFullDiskAccess(expectedPath: path)
+        if folderURL == nil {
+            return .needsFolderAccess(suggestedDirectory: targetFolder.path)
         }
 
-        // Probe errno with stat() to distinguish EPERM vs ENOENT
         var st = stat()
         if stat(path, &st) != 0 && (errno == EPERM || errno == EACCES) {
-            return .needsFullDiskAccess(expectedPath: path)
+            return .needsFolderAccess(suggestedDirectory: targetFolder.path)
         }
         return .notFound(expectedPath: path)
     }
 
-    public func listGroupChats(databaseURL: URL = WhatsAppDesktopReader.defaultDatabaseURL) -> [MonitoredGroup] {
-        guard let db = openReadOnlyDatabase(at: databaseURL) else { return [] }
+    public func listGroupChats(folderURL: URL? = nil) -> [MonitoredGroup] {
+        let dbURL = WhatsAppDesktopReader.databaseURL(forFolderOrFile: folderURL ?? WhatsAppDesktopReader.defaultContainerFolderURL)
+        guard let db = openReadOnlyDatabase(at: dbURL) else { return [] }
         defer { sqlite3_close(db) }
 
         let sql = """
@@ -87,14 +101,15 @@ public struct WhatsAppDesktopReader: Sendable {
     }
 
     /// Reads ONLY messages newer than `sinceDate` ("start from now, not old data")
-    /// from the configured monitored groups.
+    /// from the configured monitored groups inside the user-authorized folder.
     public func fetchMessages(
         since sinceDate: Date,
         monitoredGroups: [MonitoredGroup],
-        databaseURL: URL = WhatsAppDesktopReader.defaultDatabaseURL
+        folderURL: URL? = nil
     ) -> [ChatMessage] {
         let enabled = monitoredGroups.filter(\.isEnabled)
-        guard !enabled.isEmpty, let db = openReadOnlyDatabase(at: databaseURL) else {
+        let dbURL = WhatsAppDesktopReader.databaseURL(forFolderOrFile: folderURL ?? WhatsAppDesktopReader.defaultContainerFolderURL)
+        guard !enabled.isEmpty, let db = openReadOnlyDatabase(at: dbURL) else {
             return []
         }
         defer { sqlite3_close(db) }
