@@ -92,6 +92,15 @@ enum WebDashboardHTML {
         }
         .tab.active { background: rgba(255,255,255,0.18); color: #fff; border-color: rgba(255,255,255,0.34); }
         .list { display: grid; gap: 11px; }
+        .section-block { margin-bottom: 20px; }
+        .section-header {
+          display: flex; align-items: center; gap: 8px;
+          margin: 4px 2px 10px; font-size: 0.9rem; font-weight: 700; letter-spacing: 0.01em;
+        }
+        .section-count {
+          font-size: 0.72rem; padding: 2px 8px; border-radius: 999px;
+          background: var(--glass); border: 1px solid var(--glass-border); color: var(--muted);
+        }
         .glass-card {
           background: var(--glass);
           border: 1px solid var(--glass-border);
@@ -328,23 +337,45 @@ enum WebDashboardHTML {
           }
 
           const items = state.tab === 'all' ? unread : unread.filter(i => i.kind === state.tab);
-          root.innerHTML = items.length ? '<div class="list">' + items.map(item => `
-            <div class="glass-card">
-              <button class="check-btn" title="Mark as read & hide" onclick="markRead('${esc(item.id)}', this)">✓</button>
-              <div class="card-body">
-                <div class="card-top">
-                  <div class="badges">
-                    <span class="pill ${esc(item.priority)}">${esc(item.kind)}</span>
-                    <span class="pill ${esc(item.groupKind)}">${esc(item.groupName)}</span>
-                    <span class="pill">${esc(item.subject)}</span>
-                  </div>
-                  ${item.dueText ? `<span class="due">Due: ${esc(item.dueText)}</span>` : ''}
+          if (!items.length) {
+            root.innerHTML = '<div class="empty">All caught up! Nothing unread here. Unseen messages stay until you check them off.</div>';
+            return;
+          }
+
+          const official = items.filter(i => i.groupKind === 'official');
+          const unofficial = items.filter(i => i.groupKind !== 'official');
+
+          function renderSection(title, color, list) {
+            if (!list.length) return '';
+            return `
+              <div class="section-block">
+                <div class="section-header" style="color:${color}">
+                  <span>${title}</span>
+                  <span class="section-count">${list.length}</span>
                 </div>
-                <div class="title">${esc(item.title)}</div>
-                <div class="details">${esc(item.details)}</div>
-                ${item.urlOrAttachment && item.urlOrAttachment.startsWith('http') ? `<div style="margin-top:6px"><a href="${esc(item.urlOrAttachment)}" target="_blank" rel="noopener">${esc(item.urlOrAttachment)}</a></div>` : ''}
-              </div>
-            </div>`).join('') + '</div>' : '<div class="empty">All caught up! Nothing unread here. Unseen messages stay until you check them off.</div>';
+                <div class="list">
+                  ${list.map(item => `
+                    <div class="glass-card">
+                      <button class="check-btn" title="Mark as read & hide" onclick="markRead('${esc(item.id)}', this)">✓</button>
+                      <div class="card-body">
+                        <div class="card-top">
+                          <div class="badges">
+                            <span class="pill ${esc(item.priority)}">${esc(item.kind)}</span>
+                            <span class="pill ${esc(item.groupKind)}">${esc(item.groupName)}</span>
+                            <span class="pill">${esc(item.subject)}</span>
+                          </div>
+                          ${item.dueText ? `<span class="due">Due: ${esc(item.dueText)}</span>` : ''}
+                        </div>
+                        <div class="title">${esc(item.title)}</div>
+                        <div class="details">${esc(item.details)}</div>
+                        ${item.urlOrAttachment && item.urlOrAttachment.startsWith('http') ? `<div style="margin-top:6px"><a href="${esc(item.urlOrAttachment)}" target="_blank" rel="noopener">${esc(item.urlOrAttachment)}</a></div>` : ''}
+                      </div>
+                    </div>`).join('')}
+                </div>
+              </div>`;
+          }
+
+          root.innerHTML = renderSection('Official', 'var(--cyan)', official) + renderSection('Unofficial', '#ddd6fe', unofficial);
         }
 
         fetchDashboard();

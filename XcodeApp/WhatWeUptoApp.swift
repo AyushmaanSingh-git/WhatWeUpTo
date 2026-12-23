@@ -178,6 +178,14 @@ struct ContentView: View {
         .liquidGlassCard(cornerRadius: 14)
     }
 
+    private var officialItems: [FeedItem] {
+        visibleItems.filter { $0.groupKind == .official }
+    }
+
+    private var unofficialItems: [FeedItem] {
+        visibleItems.filter { $0.groupKind == .unofficial }
+    }
+
     private var checklistScroll: some View {
         ScrollView {
             if visibleItems.isEmpty {
@@ -199,30 +207,68 @@ struct ContentView: View {
                 .padding(.vertical, 64)
                 .liquidGlassCard(cornerRadius: 22)
             } else {
-                LazyVStack(spacing: 10) {
-                    ForEach(visibleItems) { item in
-                        ChecklistCard(
-                            item: item,
-                            isSeenView: selectedFilter == .seen,
-                            onAction: {
-                                Task {
-                                    if selectedFilter == .seen {
-                                        await state.markAsUnread(item.id)
-                                    } else {
-                                        await state.markAsRead(item.id)
-                                    }
-                                }
-                            }
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    if !officialItems.isEmpty {
+                        groupSection(
+                            title: "Official",
+                            systemImage: "checkmark.shield.fill",
+                            tint: .cyan,
+                            items: officialItems
                         )
-                        .transition(
-                            .asymmetric(
-                                insertion: .opacity.combined(with: .move(edge: .top)),
-                                removal: .opacity.combined(with: .move(edge: .trailing)).combined(with: .scale(scale: 0.94))
-                            )
+                    }
+                    if !unofficialItems.isEmpty {
+                        groupSection(
+                            title: "Unofficial",
+                            systemImage: "bubble.left.and.bubble.right.fill",
+                            tint: .purple,
+                            items: unofficialItems
                         )
                     }
                 }
                 .animation(.spring(response: 0.36, dampingFraction: 0.82), value: visibleItems.map(\.id))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func groupSection(title: String, systemImage: String, tint: Color, items: [FeedItem]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: systemImage)
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.headline)
+                Text("\(items.count)")
+                    .font(.caption2.bold())
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(tint.opacity(0.22))
+                    .foregroundStyle(tint)
+                    .clipShape(Capsule())
+                Spacer()
+            }
+            .padding(.horizontal, 4)
+
+            ForEach(items) { item in
+                ChecklistCard(
+                    item: item,
+                    isSeenView: selectedFilter == .seen,
+                    onAction: {
+                        Task {
+                            if selectedFilter == .seen {
+                                await state.markAsUnread(item.id)
+                            } else {
+                                await state.markAsRead(item.id)
+                            }
+                        }
+                    }
+                )
+                .transition(
+                    .asymmetric(
+                        insertion: .opacity.combined(with: .move(edge: .top)),
+                        removal: .opacity.combined(with: .move(edge: .trailing)).combined(with: .scale(scale: 0.94))
+                    )
+                )
             }
         }
     }
