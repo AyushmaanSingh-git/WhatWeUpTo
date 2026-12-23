@@ -1,26 +1,28 @@
-# WhatWeUpTo! — Minimal Liquid Glass Class WhatsApp Analyser
+# WhatWeUpTo!
 
-**WhatWeUpTo!** turns noisy student WhatsApp groups (**Official** + **Unofficial**) into a minimal, smoothly animated checklist — starting **from now** (no old history flood). Unseen items stay safely in your checklist until you click / mark them as read, at which point they animate away.
+**Stop scrolling through 500 "gm bhai" and sticker messages just to find one postponed quiz or Google Drive link.**
 
-## Features
-- **Start From Now Baseline**: Tracks only new messages after your baseline timestamp.
-- **Read-to-Clear Checklist**: Click any item's circle to mark it as read and make it disappear smoothly (with a `Seen` drawer to restore if needed). Unseen items are never auto-deleted.
-- **2-Stage BS Filter + Hybrid AI**:
-  - **Stage 1 (Local Free Filter)**: Strips 50–90% of memes, stickers, greetings, and chatter before AI runs.
-  - **Stage 2**: Defaults to **Apple Local AI (`FoundationModels` on Apple Silicon Mac)**, with optional **Google Gemini**, **OpenAI (GPT / Codex)**, **Anthropic Claude**, or **Offline Rule Engine**.
-- **Automated Mac WhatsApp Desktop Reader**: Reads your chosen WhatsApp groups read-only once Full Disk Access is granted, plus automatic Inbox folder watching (`~/.whatweupto/inbox/`).
-- **Liquid Glass UI (Mac + Phone Web/PWA)**: Native SwiftUI Liquid Glass app in Xcode (`WhatWeUpTo.xcodeproj`) + matching Glass UI web app for your Android phone / iPhone / friends.
+**WhatWeUpTo!** is a minimal macOS Liquid Glass app (with a companion Glass Web PWA for Android & iPhone) that automatically turns your **Official** and **Unofficial** WhatsApp class groups into a clean, actionable checklist.
+
+## Why WhatWeUpTo!?
+- **Start From Now:** Tracks messages from your chosen baseline timestamp forward — no flood of old chat history.
+- **Read-to-Disappear Checklist:** Click any item to mark it as read and watch it animate out of your list into the `Seen` tab. Unseen items are **never** auto-deleted.
+- **2-Stage BS Filter:**
+  1. **Local Rule Filter:** Instantly drops memes, `<Media omitted>`, emoji reactions, birthday spam, and off-topic banter while rescuing buried academic gold (rescheduled labs, Drive notes, exam tips).
+  2. **Hybrid AI Extraction:** Uses **Apple Local AI (`FoundationModels`)** on Apple Silicon Macs by default (free, private, offline), with optional **Google Gemini**, **OpenAI**, or **Claude** API support.
+- **Automated Mac Sync:** Connects read-only to WhatsApp Desktop on macOS (with Full Disk Access) or watches local `.txt` export inbox folders (`~/.whatweupto/inbox/`).
+- **Liquid Glass Everywhere:** Native SwiftUI Liquid Glass UI for macOS 27 / Xcode 27, plus a built-in Glass UI web server you can open on your phone or share on your network.
 
 ---
 
 ## Run the Mac App in Xcode 27
 ```bash
-open /Users/rudra-ka-khazana/.gemini/antigravity/scratch/WhatWeUpto/WhatWeUpTo.xcodeproj
+open WhatWeUpTo.xcodeproj
 ```
-Press **Cmd+R** in Xcode to launch **WhatWeUpTo!.app**.
+Press **Cmd + R** in Xcode to launch **WhatWeUpTo!.app**.
 
 ## Run the Phone / Web Glass UI Server
 ```bash
-swift run --disable-sandbox --package-path /Users/rudra-ka-khazana/.gemini/antigravity/scratch/WhatWeUpto whatweupto serve --port 8080 --demo
+swift run --disable-sandbox whatweupto serve --port 8080 --demo
 ```
 Open `http://localhost:8080` on Mac, or the printed `http://<your-mac-ip>:8080` URL on your Android phone (Chrome → **Add to Home Screen**).
