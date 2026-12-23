@@ -366,6 +366,17 @@ struct SetupSheetView: View {
     @Bindable var state: AppState
     @Environment(\.dismiss) private var dismiss
     @State private var pickingGroup: GroupKind?
+    @State private var groupSearchText = ""
+
+    private var enabledGroupCount: Int {
+        state.config.monitoredGroups.filter(\.isEnabled).count
+    }
+
+    private var filteredGroups: [MonitoredGroup] {
+        let query = groupSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return state.config.monitoredGroups }
+        return state.config.monitoredGroups.filter { $0.name.lowercased().contains(query) }
+    }
 
     var body: some View {
         NavigationStack {
@@ -407,12 +418,28 @@ struct SetupSheetView: View {
                 }
 
                 if !state.config.monitoredGroups.isEmpty {
-                    Section("Discovered WhatsApp Groups (\(state.config.monitoredGroups.count))") {
-                        ForEach(state.config.monitoredGroups) { grp in
+                    Section("WhatsApp Groups (\(enabledGroupCount) of \(state.config.monitoredGroups.count) selected)") {
+                        HStack(spacing: 10) {
+                            Text("Groups start unchecked. Check only the ones you want to track.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if enabledGroupCount > 0 {
+                                Button("Uncheck All") {
+                                    Task { await state.uncheckAllGroups() }
+                                }
+                                .font(.caption)
+                            }
+                        }
+
+                        TextField("Search groups...", text: $groupSearchText)
+                            .textFieldStyle(.roundedBorder)
+
+                        ForEach(filteredGroups) { grp in
                             HStack {
                                 Toggle(grp.name, isOn: Binding(
                                     get: { grp.isEnabled },
-                                    set: { _ in Task { await state.toggleGroupEnabled(id: grp.id) } }
+                                    set: { newValue in Task { await state.setGroupEnabled(id: grp.id, enabled: newValue) } }
                                 ))
                                 Picker("", selection: Binding(
                                     get: { grp.kind },
@@ -478,7 +505,12 @@ struct SetupSheetView: View {
             .navigationTitle("WhatWeUpTo! Setup")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    Button("Done") {
+                        dismiss()
+                        if state.whatsappStatus.isReady {
+                            Task { await state.syncNow() }
+                        }
+                    }
                 }
             }
         }

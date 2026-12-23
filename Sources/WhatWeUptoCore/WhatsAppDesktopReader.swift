@@ -77,7 +77,7 @@ public struct WhatsAppDesktopReader: Sendable {
         WHERE (ZCONTACTJID LIKE '%@g.us' OR ZSESSIONTYPE = 1)
           AND ZPARTNERNAME IS NOT NULL
         ORDER BY ZLASTMESSAGEDATE DESC
-        LIMIT 100;
+        LIMIT 200;
         """
 
         var stmt: OpaquePointer?
@@ -95,7 +95,7 @@ public struct WhatsAppDesktopReader: Sendable {
             let lastTs = sqlite3_column_double(stmt, 2)
             let lastDate = lastTs > 0 ? Date(timeIntervalSinceReferenceDate: lastTs) : nil
             let inferredKind: GroupKind = inferGroupKind(from: name)
-            groups.append(MonitoredGroup(id: jid, name: name, kind: inferredKind, isEnabled: true, lastSyncedAt: lastDate))
+            groups.append(MonitoredGroup(id: jid, name: name, kind: inferredKind, isEnabled: false, lastSyncedAt: lastDate))
         }
         return groups
     }

@@ -117,11 +117,16 @@ final class AppState {
         statusMessage = "Saved (\(config.provider.displayName))"
     }
 
-    func toggleGroupEnabled(id: String) async {
+    func setGroupEnabled(id: String, enabled: Bool) async {
         if let idx = config.monitoredGroups.firstIndex(where: { $0.id == id }) {
-            config.monitoredGroups[idx].isEnabled.toggle()
+            config.monitoredGroups[idx].isEnabled = enabled
             await store.updateConfig(config)
         }
+    }
+
+    func uncheckAllGroups() async {
+        config.monitoredGroups = await store.setAllGroupsEnabled(false)
+        statusMessage = "All groups unchecked"
     }
 
     func setGroupKind(id: String, kind: GroupKind) async {

@@ -151,9 +151,25 @@ struct WhatWeUptoVerify {
         await store.updateConfig(cfg)
         _ = await store.resetBaselineToNow(clearExistingItems: true)
 
+        // Newly discovered groups must default to unchecked (`isEnabled == false`)
+        let discovered = await store.refreshWhatsAppGroups(folderURL: dbURL)
+        assertTrue(discovered.count == 2, "Expected 2 discovered groups, got \(discovered.count)")
+        assertTrue(discovered.allSatisfy { !$0.isEnabled }, "Expected all newly discovered groups to start unchecked")
+
+        // Sync while all groups remain unchecked must ingest nothing
+        let syncedWhileUnchecked = await store.syncFromWhatsAppDesktop(folderURL: dbURL)
+        assertTrue(!syncedWhileUnchecked, "Expected no sync when all groups are unchecked")
+
+        // Explicitly check the groups, then sync should ingest post-baseline messages
+        var updatedCfg = await store.currentConfig()
+        for idx in updatedCfg.monitoredGroups.indices {
+            updatedCfg.monitoredGroups[idx].isEnabled = true
+        }
+        await store.updateConfig(updatedCfg)
+
         // Note: `baseline` above is within milliseconds of `resetBaselineToNow`, while oldTs is -3600s and newTs is +120s
         let synced = await store.syncFromWhatsAppDesktop(folderURL: dbURL)
-        assertTrue(synced, "Expected SQLite sync to ingest new messages")
+        assertTrue(synced, "Expected SQLite sync to ingest new messages after enabling groups")
 
         let report = await store.currentReport()
         assertTrue(report.unreadFeedItems.allSatisfy { !$0.title.contains("OLD MESSAGE") && !$0.details.contains("OLD MESSAGE") }, "Old pre-baseline message leaked!")

@@ -61,17 +61,36 @@ public actor WorkspaceStore {
     }
 
     /// Discovers WhatsApp Desktop groups and merges newly seen ones into `llmConfig.monitoredGroups`.
+    /// Newly discovered groups default to unchecked (`isEnabled == false`) while preserving existing selections.
     @discardableResult
     public func refreshWhatsAppGroups(folderURL: URL? = nil) -> [MonitoredGroup] {
         let discovered = desktopReader.listGroupChats(folderURL: folderURL)
         guard !discovered.isEmpty else { return llmConfig.monitoredGroups }
 
         var existingByID = Dictionary(uniqueKeysWithValues: llmConfig.monitoredGroups.map { ($0.id, $0) })
-        for grp in discovered where existingByID[grp.id] == nil {
-            existingByID[grp.id] = grp
+        for grp in discovered {
+            if var existing = existingByID[grp.id] {
+                existing.name = grp.name
+                if let latest = grp.lastSyncedAt {
+                    existing.lastSyncedAt = max(existing.lastSyncedAt ?? .distantPast, latest)
+                }
+                existingByID[grp.id] = existing
+            } else {
+                existingByID[grp.id] = grp
+            }
         }
         llmConfig.monitoredGroups = Array(existingByID.values).sorted {
-            ($0.lastSyncedAt ?? .distantPast) > ($1.lastSyncedAt ?? .distantPast)
+            if $0.isEnabled != $1.isEnabled { return $0.isEnabled }
+            return ($0.lastSyncedAt ?? .distantPast) > ($1.lastSyncedAt ?? .distantPast)
+        }
+        saveConfig()
+        return llmConfig.monitoredGroups
+    }
+
+    @discardableResult
+    public func setAllGroupsEnabled(_ enabled: Bool) -> [MonitoredGroup] {
+        for idx in llmConfig.monitoredGroups.indices {
+            llmConfig.monitoredGroups[idx].isEnabled = enabled
         }
         saveConfig()
         return llmConfig.monitoredGroups
@@ -102,7 +121,7 @@ public actor WorkspaceStore {
         if llmConfig.monitoredGroups.isEmpty {
             _ = refreshWhatsAppGroups(folderURL: folderURL)
         }
-        let cutoff = max(report.trackingStartedAt, report.lastAutoSyncAt ?? report.trackingStartedAt)
+        let cutoff = report.trackingStartedAt
         let messages = desktopReader.fetchMessages(
             since: cutoff,
             monitoredGroups: llmConfig.monitoredGroups,

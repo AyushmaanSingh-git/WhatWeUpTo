@@ -145,7 +145,7 @@ public struct MonitoredGroup: Codable, Sendable, Identifiable, Hashable {
         id: String,
         name: String,
         kind: GroupKind = .unofficial,
-        isEnabled: Bool = true,
+        isEnabled: Bool = false,
         lastSyncedAt: Date? = nil
     ) {
         self.id = id
