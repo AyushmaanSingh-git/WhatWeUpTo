@@ -176,6 +176,14 @@ struct WhatWeUptoVerify {
         assertTrue(report.unreadFeedItems.contains { $0.title.contains("DSA Assignment 4") }, "New official message missing")
         assertTrue(report.unreadFeedItems.contains { $0.urlOrAttachment?.contains("drive.google.com") == true }, "New unofficial Drive link missing")
         assertTrue(!report.unreadFeedItems.contains { $0.title.contains("gm bhai") }, "Unofficial BS leaked")
+
+        // Moving baseline backward must allow testing with earlier historical messages
+        _ = await store.setBaseline(to: baseline.addingTimeInterval(-7200), clearExistingItems: false)
+        let syncedEarlier = await store.syncFromWhatsAppDesktop(folderURL: dbURL)
+        assertTrue(syncedEarlier, "Expected SQLite sync after backdating baseline to ingest older message")
+        let backdatedReport = await store.currentReport()
+        assertTrue(backdatedReport.unreadFeedItems.contains { $0.title.contains("OLD MESSAGE") || $0.details.contains("OLD MESSAGE") }, "Backdated baseline did not ingest older message")
+        assertTrue(backdatedReport.unreadFeedItems.contains { $0.title.contains("DSA Assignment 4") }, "Existing unread items lost after backdating baseline")
         print("PASS: testWhatsAppSQLiteBaselineStartFromNow")
     }
 
@@ -206,6 +214,13 @@ struct WhatWeUptoVerify {
             let updated = await store.currentReport()
             assertTrue(!updated.unreadFeedItems.contains { $0.id == first.id }, "Item still unread after /read")
         }
+        let customBaselineBody = Data(#"{"date":"2026-12-15T10:30:00Z","sync":false}"#.utf8)
+        let baselineResp = await server.route(HTTPRequest(method: "POST", path: "/api/baseline", body: customBaselineBody))
+        assertTrue(baselineResp.statusCode == 200, "Custom baseline route failed")
+        assertTrue(String(data: baselineResp.body, encoding: .utf8)?.contains("2026-12-15T10:30:00Z") == true, "Custom baseline date not persisted")
+
+        let nowBaselineResp = await server.route(HTTPRequest(method: "POST", path: "/api/baseline/now"))
+        assertTrue(nowBaselineResp.statusCode == 200, "Reset baseline now route failed")
         print("PASS: testHTTPServerRoutes")
     }
 }

@@ -222,6 +222,25 @@ enum WebDashboardHTML {
           await fetchDashboard();
         }
 
+        async function applyCustomBaseline() {
+          const input = document.getElementById('baselineDateInput');
+          if (!input || !input.value) return;
+          const parsed = new Date(input.value);
+          if (isNaN(parsed.getTime())) return;
+          await fetch('/api/baseline', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ date: parsed.toISOString(), sync: true })
+          });
+          await fetchDashboard();
+        }
+
+        function toLocalInputValue(iso) {
+          const d = iso ? new Date(iso) : new Date();
+          const pad = n => String(n).padStart(2, '0');
+          return `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        }
+
         async function markRead(id, el) {
           const card = el.closest('.glass-card');
           if (card) card.classList.add('vanishing');
@@ -290,9 +309,13 @@ enum WebDashboardHTML {
             root.innerHTML = `
               <div class="panel">
                 <div class="glass-card" style="display:block">
-                  <h3 style="margin:0 0 6px">Start From Now (Zero Old Clutter)</h3>
-                  <p class="details" style="margin:0 0 10px">Unseen items are never auto-deleted. Click below to set the baseline to right now for future WhatsApp syncs.</p>
-                  <button class="btn primary" onclick="resetBaseline()">Set Baseline to Now</button>
+                  <h3 style="margin:0 0 6px">Baseline Date (Start From Now or Backdate to Test)</h3>
+                  <p class="details" style="margin:0 0 10px">Unseen items are never auto-deleted. Move the baseline back to test with earlier messages, or reset it to right now.</p>
+                  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+                    <input id="baselineDateInput" type="datetime-local" value="${toLocalInputValue(r.trackingStartedAt)}" style="flex:1;min-width:200px" />
+                    <button class="btn primary" onclick="applyCustomBaseline()">Set Baseline Date</button>
+                  </div>
+                  <button class="btn" onclick="resetBaseline()">Set Baseline to Now</button>
                 </div>
 
                 <form class="glass-card" style="display:block" onsubmit="saveConfig(event)">

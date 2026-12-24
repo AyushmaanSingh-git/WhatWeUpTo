@@ -116,6 +116,7 @@ public struct WhatsAppDesktopReader: Sendable {
 
         let groupLookup = Dictionary(uniqueKeysWithValues: enabled.map { ($0.id, $0) })
         let sinceRef = sinceDate.timeIntervalSinceReferenceDate
+        let placeholders = Array(repeating: "?", count: enabled.count).joined(separator: ", ")
 
         let sql = """
         SELECT
@@ -127,7 +128,7 @@ public struct WhatsAppDesktopReader: Sendable {
             m.ZISFROMME
         FROM ZWAMESSAGE m
         JOIN ZWACHATSESSION s ON m.ZCHATSESSION = s.Z_PK
-        WHERE (s.ZCONTACTJID LIKE '%@g.us' OR s.ZSESSIONTYPE = 1)
+        WHERE s.ZCONTACTJID IN (\(placeholders))
           AND m.ZMESSAGEDATE > ?
           AND m.ZTEXT IS NOT NULL
         ORDER BY m.ZMESSAGEDATE ASC
@@ -140,7 +141,11 @@ public struct WhatsAppDesktopReader: Sendable {
         }
         defer { sqlite3_finalize(stmt) }
 
-        sqlite3_bind_double(stmt, 1, sinceRef)
+        let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (idx, grp) in enabled.enumerated() {
+            sqlite3_bind_text(stmt, Int32(idx + 1), grp.id, -1, sqliteTransient)
+        }
+        sqlite3_bind_double(stmt, Int32(enabled.count + 1), sinceRef)
 
         let parser = WhatsAppParser()
         let formatter = ISO8601DateFormatter()

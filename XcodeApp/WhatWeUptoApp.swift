@@ -367,6 +367,7 @@ struct SetupSheetView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var pickingGroup: GroupKind?
     @State private var groupSearchText = ""
+    @State private var customBaselineDate = Date()
 
     private var enabledGroupCount: Int {
         state.config.monitoredGroups.filter(\.isEnabled).count
@@ -406,14 +407,37 @@ struct SetupSheetView: View {
 
                     Toggle("Auto-sync every \(state.config.syncIntervalSeconds)s", isOn: $state.config.autoSyncEnabled)
 
-                    HStack {
-                        Text("Start-from-now baseline:")
-                        Spacer()
-                        Text(state.report.trackingStartedAt.formatted(date: .abbreviated, time: .shortened))
+                    LabeledContent("Current Baseline", value: state.report.trackingStartedAt.formatted(date: .abbreviated, time: .shortened))
+
+                    DatePicker(
+                        "Custom Baseline",
+                        selection: $customBaselineDate,
+                        in: ...Date(),
+                        displayedComponents: [.date, .hourAndMinute]
+                    )
+
+                    HStack(spacing: 8) {
+                        Text("Quick backdate:")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
+                        Button("1 Day Ago") { customBaselineDate = Date().addingTimeInterval(-86_400) }
+                        Button("3 Days Ago") { customBaselineDate = Date().addingTimeInterval(-3 * 86_400) }
+                        Button("7 Days Ago") { customBaselineDate = Date().addingTimeInterval(-7 * 86_400) }
+                        Spacer()
                     }
-                    Button("Set Baseline to Now (Ignore Older Messages)") {
-                        Task { await state.resetBaselineToNow() }
+                    .controlSize(.small)
+
+                    HStack(spacing: 10) {
+                        Button("Apply Baseline Date") {
+                            Task { await state.setBaseline(to: customBaselineDate) }
+                        }
+                        .buttonStyle(.borderedProminent)
+
+                        Button("Set Baseline to Now") {
+                            let now = Date()
+                            customBaselineDate = now
+                            Task { await state.resetBaselineToNow() }
+                        }
                     }
                 }
 
@@ -513,6 +537,12 @@ struct SetupSheetView: View {
                     }
                 }
             }
+        }
+        .onAppear {
+            customBaselineDate = state.report.trackingStartedAt
+        }
+        .onChange(of: state.report.trackingStartedAt) { _, newValue in
+            customBaselineDate = newValue
         }
         .fileImporter(
             isPresented: Binding(get: { pickingGroup != nil }, set: { if !$0 { pickingGroup = nil } }),

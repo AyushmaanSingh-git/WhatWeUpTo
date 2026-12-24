@@ -96,18 +96,24 @@ public actor WorkspaceStore {
         return llmConfig.monitoredGroups
     }
 
-    /// Sets the "start from now" baseline so older WhatsApp history before this moment is ignored.
+    /// Sets the baseline timestamp (`trackingStartedAt`) to a custom date (e.g., earlier for testing)
+    /// without removing unseen checklist items unless `clearExistingItems` is true.
     @discardableResult
-    public func resetBaselineToNow(clearExistingItems: Bool = false) -> AnalysisReport {
-        let now = Date()
+    public func setBaseline(to date: Date, clearExistingItems: Bool = false) -> AnalysisReport {
         if clearExistingItems {
-            report = AnalysisReport(trackingStartedAt: now, lastAutoSyncAt: now)
+            report = AnalysisReport(trackingStartedAt: date, lastAutoSyncAt: date)
         } else {
-            report.trackingStartedAt = now
-            report.lastAutoSyncAt = now
+            report.trackingStartedAt = date
+            report.lastAutoSyncAt = date
         }
         saveReport()
         return report
+    }
+
+    /// Sets the "start from now" baseline so older WhatsApp history before this moment is ignored.
+    @discardableResult
+    public func resetBaselineToNow(clearExistingItems: Bool = false) -> AnalysisReport {
+        setBaseline(to: Date(), clearExistingItems: clearExistingItems)
     }
 
     /// Automatically pulls ONLY messages newer than `max(trackingStartedAt, lastAutoSyncAt)` from the user-authorized WhatsApp folder.

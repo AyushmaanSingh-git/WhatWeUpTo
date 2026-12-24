@@ -76,6 +76,15 @@ final class AppState {
         statusMessage = "Demo loaded • \(report.stats.noiseReductionPercent)% BS filtered"
     }
 
+    func setBaseline(to date: Date) async {
+        report = await store.setBaseline(to: date, clearExistingItems: false)
+        if whatsappStatus.isReady {
+            await syncNow()
+        } else {
+            statusMessage = "Baseline set to \(date.formatted(date: .abbreviated, time: .shortened))"
+        }
+    }
+
     func resetBaselineToNow() async {
         report = await store.resetBaselineToNow(clearExistingItems: false)
         statusMessage = "Baseline set to now (old messages ignored)"

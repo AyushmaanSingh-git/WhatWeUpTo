@@ -199,6 +199,22 @@ public final class WhatWeUptoHTTPServer: @unchecked Sendable {
         case ("POST", "/api/baseline/now"):
             let report = await store.resetBaselineToNow(clearExistingItems: false)
             return .json(report)
+        case ("POST", "/api/baseline"):
+            struct BaselineDTO: Decodable {
+                let date: Date
+                let sync: Bool?
+            }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            guard let dto = try? decoder.decode(BaselineDTO.self, from: request.body) else {
+                return .json(["error": "Invalid baseline JSON; expected ISO-8601 'date'"], statusCode: 400)
+            }
+            _ = await store.setBaseline(to: dto.date, clearExistingItems: false)
+            if dto.sync ?? true {
+                _ = await store.syncFromWhatsAppDesktop()
+            }
+            let report = await store.currentReport()
+            return .json(report)
         case ("POST", "/api/analyze"):
             struct AnalyzeDTO: Decodable {
                 let officialText: String?
