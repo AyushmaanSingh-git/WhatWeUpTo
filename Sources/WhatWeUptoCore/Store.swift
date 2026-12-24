@@ -167,6 +167,41 @@ public actor WorkspaceStore {
     }
 
     @discardableResult
+    public func ingestPDF(url: URL, group: GroupKind) async -> Bool {
+        let parser = WhatsAppParser()
+        let name = url.lastPathComponent
+        let now = Date()
+        let rawTS = ISO8601DateFormatter().string(from: now)
+        let inspection = PDFNoticeScanner().inspect(url: url, displayName: name)
+        let text: String
+        let extractedForURLs: String
+        switch inspection {
+        case .notice(let extracted):
+            text = "[PDF Notice: \(name)]\n\(extracted)"
+            extractedForURLs = extracted
+        case .nonNotice(_, let summary):
+            text = summary
+            extractedForURLs = ""
+        }
+        let msg = ChatMessage(
+            id: parser.stableHash("pdf|\(url.path)|\(rawTS)"),
+            timestamp: now,
+            rawTimestamp: rawTS,
+            sender: "PDF Notice",
+            text: text,
+            group: group,
+            groupName: group.displayName,
+            isSystemMessage: false,
+            urls: parser.extractURLs(from: extractedForURLs),
+            attachments: [name]
+        )
+        let fresh = await analyzer.analyze(messages: [msg], config: llmConfig)
+        mergeIntoReport(fresh)
+        saveReport()
+        return true
+    }
+
+    @discardableResult
     public func loadDemo() async -> AnalysisReport {
         await ingest(
             officialText: SampleData.officialChat,
@@ -223,7 +258,7 @@ public actor WorkspaceStore {
     }
 
     @discardableResult
-    public func addManualTodo(title: String, subject: String, priority: Priority) -> AnalysisReport {
+    public func addManualTodo(title: String, subject: String, priority: Priority, group: GroupKind = .official) -> AnalysisReport {
         let id = "todo-manual-\(UUID().uuidString.prefix(8))"
         let cleanSubject = subject.isEmpty ? "General" : subject
         let item = TodoItem(
@@ -233,7 +268,7 @@ public actor WorkspaceStore {
             subject: cleanSubject,
             priority: priority,
             isCompleted: false,
-            sourceGroup: .official,
+            sourceGroup: group,
             sender: "You"
         )
         let feed = FeedItem(
@@ -241,10 +276,11 @@ public actor WorkspaceStore {
             kind: .todo,
             title: title,
             details: "Added manually",
+            fullMessage: title,
             subject: cleanSubject,
             priority: priority,
             groupName: "Personal",
-            groupKind: .official,
+            groupKind: group,
             sender: "You",
             timestamp: Date()
         )
@@ -254,19 +290,24 @@ public actor WorkspaceStore {
         return report
     }
 
-    public func clearAll() -> AnalysisReport {
-        report = AnalysisReport(trackingStartedAt: Date())
+    public func clearAll(preserveBaseline: Bool = false) -> AnalysisReport {
+        let baseline = preserveBaseline ? report.trackingStartedAt : Date()
+        report = AnalysisReport(trackingStartedAt: baseline, lastAutoSyncAt: nil)
         processedInboxFiles.removeAll()
         saveReport()
         return report
     }
 
     /// Automatically scans `~/.whatweupto/inbox/official` and `~/.whatweupto/inbox/unofficial`
-    /// for newly dropped `.txt` exports.
+    /// for newly dropped `.txt` exports and `.pdf` notice files.
     @discardableResult
     public func scanInboxIfNeeded() async -> Bool {
         var newOfficialTexts: [String] = []
         var newUnofficialTexts: [String] = []
+        var pdfMessages: [ChatMessage] = []
+        let pdfScanner = PDFNoticeScanner()
+        let parser = WhatsAppParser()
+        let isoFormatter = ISO8601DateFormatter()
 
         for (dir, isOfficial) in [(officialInboxURL, true), (unofficialInboxURL, false)] {
             guard let files = try? FileManager.default.contentsOfDirectory(
@@ -275,30 +316,67 @@ public actor WorkspaceStore {
                 options: [.skipsHiddenFiles]
             ) else { continue }
 
-            for fileURL in files where fileURL.pathExtension.lowercased() == "txt" {
+            for fileURL in files {
+                let ext = fileURL.pathExtension.lowercased()
+                guard ext == "txt" || ext == "pdf" else { continue }
                 let modDate = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date.distantPast
                 let token = "\(fileURL.path)|\(modDate.timeIntervalSince1970)"
                 guard !processedInboxFiles.contains(token) else { continue }
-                if let content = try? String(contentsOf: fileURL, encoding: .utf8) {
+
+                if ext == "txt", let content = try? String(contentsOf: fileURL, encoding: .utf8) {
                     processedInboxFiles.insert(token)
                     if isOfficial {
                         newOfficialTexts.append(content)
                     } else {
                         newUnofficialTexts.append(content)
                     }
+                } else if ext == "pdf" {
+                    processedInboxFiles.insert(token)
+                    let groupKind: GroupKind = isOfficial ? .official : .unofficial
+                    let name = fileURL.lastPathComponent
+                    let rawTS = isoFormatter.string(from: modDate)
+                    let text: String
+                    let urlSource: String
+                    switch pdfScanner.inspect(url: fileURL, displayName: name) {
+                    case .notice(let extracted):
+                        text = "[PDF Notice: \(name)]\n\(extracted)"
+                        urlSource = extracted
+                    case .nonNotice(_, let summary):
+                        text = summary
+                        urlSource = ""
+                    }
+                    pdfMessages.append(ChatMessage(
+                        id: parser.stableHash("pdf|\(fileURL.path)|\(rawTS)"),
+                        timestamp: modDate,
+                        rawTimestamp: rawTS,
+                        sender: "PDF Notice",
+                        text: text,
+                        group: groupKind,
+                        groupName: groupKind.displayName,
+                        isSystemMessage: false,
+                        urls: parser.extractURLs(from: urlSource),
+                        attachments: [name]
+                    ))
                 }
             }
         }
 
-        if newOfficialTexts.isEmpty && newUnofficialTexts.isEmpty {
+        if newOfficialTexts.isEmpty && newUnofficialTexts.isEmpty && pdfMessages.isEmpty {
             return false
         }
 
-        await ingest(
-            officialText: newOfficialTexts.joined(separator: "\n"),
-            unofficialText: newUnofficialTexts.joined(separator: "\n"),
-            replaceExisting: false
-        )
+        if !newOfficialTexts.isEmpty || !newUnofficialTexts.isEmpty {
+            await ingest(
+                officialText: newOfficialTexts.joined(separator: "\n"),
+                unofficialText: newUnofficialTexts.joined(separator: "\n"),
+                replaceExisting: false
+            )
+        }
+        if !pdfMessages.isEmpty {
+            let freshPDF = await analyzer.analyze(messages: pdfMessages, config: llmConfig)
+            mergeIntoReport(freshPDF)
+            saveReport()
+        }
         return true
     }
 
@@ -307,15 +385,18 @@ public actor WorkspaceStore {
             uniqueKeysWithValues: report.todos.map { ($0.id, $0.isCompleted) }
         )
 
+        let consolidator = EventConsolidator()
         var mergedFeed = report.feedItems
         for var item in incoming.feedItems {
             if report.readItemIDs.contains(item.id) {
                 item.isRead = true
             }
-            if let idx = mergedFeed.firstIndex(where: { $0.id == item.id }) {
-                item.isRead = mergedFeed[idx].isRead || item.isRead
-                item.readAt = mergedFeed[idx].readAt ?? item.readAt
-                mergedFeed[idx] = item
+            if let idx = mergedFeed.firstIndex(where: { consolidator.isSameEvent($0, item) }) {
+                let (consolidated, resurfaced) = consolidator.merge(existing: mergedFeed[idx], incoming: item)
+                mergedFeed[idx] = consolidated
+                if resurfaced {
+                    report.readItemIDs.remove(consolidated.id)
+                }
             } else {
                 mergedFeed.append(item)
             }
@@ -350,10 +431,7 @@ public actor WorkspaceStore {
             mergedMaterials.append(mat)
         }
 
-        report.feedItems = mergedFeed.sorted {
-            if $0.priority != $1.priority { return $0.priority > $1.priority }
-            return $0.timestamp > $1.timestamp
-        }
+        report.feedItems = EventConsolidator.sortFeedItems(mergedFeed)
         report.todos = mergedTodos.sorted { $0.priority > $1.priority }
         report.deadlines = mergedDeadlines.sorted { ($0.dueDate ?? .distantFuture) < ($1.dueDate ?? .distantFuture) }
         report.updates = mergedUpdates.sorted { $0.timestamp > $1.timestamp }
