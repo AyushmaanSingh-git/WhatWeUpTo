@@ -90,6 +90,18 @@ final class AppState {
         statusMessage = "Baseline set to now (old messages ignored)"
     }
 
+    func clearChecklistData() async {
+        report = await store.clearAll(preserveBaseline: true)
+        statusMessage = "Checklist & seen cleared • Baseline kept"
+    }
+
+    func clearAllAndResync() async {
+        guard !isSyncing else { return }
+        report = await store.clearAll(preserveBaseline: true)
+        statusMessage = "Cleared all & seen • Re-syncing..."
+        await syncNow()
+    }
+
     func markAsRead(_ id: String) async {
         report = await store.markFeedItemRead(id: id)
         statusMessage = "\(report.unreadFeedItems.count) unread remaining"
@@ -100,10 +112,10 @@ final class AppState {
         statusMessage = "\(report.unreadFeedItems.count) unread remaining"
     }
 
-    func addManualTodo(title: String, subject: String) async {
+    func addManualTodo(title: String, subject: String, group: GroupKind = .official) async {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        report = await store.addManualTodo(title: trimmed, subject: subject, priority: .medium)
+        report = await store.addManualTodo(title: trimmed, subject: subject, priority: .medium, group: group)
         statusMessage = "Added to checklist"
     }
 
@@ -118,7 +130,24 @@ final class AppState {
         )
         officialDraft = ""
         unofficialDraft = ""
-        statusMessage = "Added • \(report.stats.noiseReductionPercent)% BS removed"
+        statusMessage = "Added • \(report.stats.noiseReductionPercent)% noise removed"
+    }
+
+    func importNoticeFile(url: URL, group: GroupKind) async {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+
+        if url.pathExtension.lowercased() == "pdf" {
+            isSyncing = true
+            defer { isSyncing = false }
+            let ok = await store.ingestPDF(url: url, group: group)
+            report = await store.currentReport()
+            statusMessage = ok ? "Scanned PDF notice: \(url.lastPathComponent)" : "No readable text found in PDF"
+        } else if let text = try? String(contentsOf: url, encoding: .utf8) {
+            if group == .official { officialDraft = text }
+            else { unofficialDraft = text }
+            statusMessage = "Loaded \(url.lastPathComponent)"
+        }
     }
 
     func saveConfig() async {
