@@ -196,6 +196,12 @@ public final class WhatWeUptoHTTPServer: @unchecked Sendable {
             _ = await store.syncFromWhatsAppDesktop()
             let report = await store.currentReport()
             return .json(report)
+        case ("POST", "/api/clear-resync"):
+            _ = await store.clearAll(preserveBaseline: true)
+            _ = await store.scanInboxIfNeeded()
+            _ = await store.syncFromWhatsAppDesktop()
+            let report = await store.currentReport()
+            return .json(report)
         case ("POST", "/api/baseline/now"):
             let report = await store.resetBaselineToNow(clearExistingItems: false)
             return .json(report)
