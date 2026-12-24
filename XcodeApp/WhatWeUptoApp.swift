@@ -2,23 +2,36 @@ import SwiftUI
 import UniformTypeIdentifiers
 import WhatWeUptoCore
 
-enum ChecklistFilter: String, CaseIterable, Identifiable {
-    case all = "All Unread"
-    case deadline = "Deadlines"
-    case todo = "To-Dos"
-    case update = "Updates"
-    case material = "Materials"
+enum SidebarSection: String, CaseIterable, Identifiable {
+    case official = "Official"
+    case unofficial = "Unofficial"
     case seen = "Seen"
 
     var id: String { rawValue }
 
-    var kind: FeedItemKind? {
+    var icon: String {
         switch self {
-        case .deadline: return .deadline
-        case .todo: return .todo
-        case .update: return .update
-        case .material: return .material
-        case .all, .seen: return nil
+        case .official: return "tray.full"
+        case .unofficial: return "bubble.left.and.bubble.right"
+        case .seen: return "checkmark.circle"
+        }
+    }
+}
+
+enum KindFilter: String, CaseIterable, Identifiable {
+    case all = "All"
+    case tasks = "Tasks"
+    case update = "Updates"
+    case material = "Materials"
+
+    var id: String { rawValue }
+
+    func matches(_ item: FeedItem) -> Bool {
+        switch self {
+        case .all: return true
+        case .tasks: return item.kind == .deadline || item.kind == .todo
+        case .update: return item.kind == .update
+        case .material: return item.kind == .material
         }
     }
 }
@@ -30,232 +43,271 @@ struct WhatWeUptoMacApp: App {
     var body: some Scene {
         WindowGroup("WhatWeUpTo!") {
             ContentView(state: state)
-                .frame(minWidth: 760, minHeight: 560)
+                .frame(minWidth: 780, minHeight: 560)
         }
-        .windowStyle(.hiddenTitleBar)
+        .windowStyle(.titleBar)
     }
 }
 
 struct ContentView: View {
     @Bindable var state: AppState
-    @State private var selectedFilter: ChecklistFilter = .all
+    @State private var selectedSection: SidebarSection = .official
+    @State private var selectedKind: KindFilter = .all
+    @State private var showSideMenu = true
     @State private var showSetupSheet = false
+    @State private var confirmClearResync = false
+    @State private var selectedItem: FeedItem?
     @State private var quickTodoTitle = ""
-    @Namespace private var filterNamespace
+
+    private var sectionItems: [FeedItem] {
+        switch selectedSection {
+        case .official:
+            return state.report.unreadFeedItems.filter { $0.groupKind == .official }
+        case .unofficial:
+            return state.report.unreadFeedItems.filter { $0.groupKind == .unofficial }
+        case .seen:
+            return state.report.readFeedItems
+        }
+    }
 
     private var visibleItems: [FeedItem] {
-        let base: [FeedItem]
-        if selectedFilter == .seen {
-            base = state.report.readFeedItems
-        } else if let kind = selectedFilter.kind {
-            base = state.report.unreadFeedItems.filter { $0.kind == kind }
-        } else {
-            base = state.report.unreadFeedItems
+        guard selectedSection != .seen else {
+            return sectionItems
         }
-        return base
+        return EventConsolidator.sortFeedItems(sectionItems.filter { selectedKind.matches($0) })
+    }
+
+    private var importantItems: [FeedItem] {
+        visibleItems.filter(\.isImportantSection)
+    }
+
+    private var generalItems: [FeedItem] {
+        visibleItems.filter { !$0.isImportantSection }
+    }
+
+    private var officialCount: Int {
+        state.report.unreadFeedItems.filter { $0.groupKind == .official }.count
+    }
+
+    private var unofficialCount: Int {
+        state.report.unreadFeedItems.filter { $0.groupKind == .unofficial }.count
+    }
+
+    private var seenCount: Int {
+        state.report.readFeedItems.count
     }
 
     var body: some View {
-        ZStack {
-            AmbientGlassBackground()
+        HStack(spacing: 0) {
+            if showSideMenu {
+                SideMenuView(
+                    selectedSection: $selectedSection,
+                    officialCount: officialCount,
+                    unofficialCount: unofficialCount,
+                    seenCount: seenCount,
+                    state: state,
+                    onSelectSection: { section in
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            selectedSection = section
+                            selectedKind = .all
+                        }
+                    },
+                    onOpenSettings: { showSetupSheet = true },
+                    onClearAndResync: { confirmClearResync = true }
+                )
+                .frame(width: 216)
+                .transition(.move(edge: .leading).combined(with: .opacity))
 
-            VStack(spacing: 16) {
-                headerBar
-                filterBar
-                quickAddBar
-                checklistScroll
+                Divider()
             }
-            .padding(.horizontal, 24)
-            .padding(.top, 20)
-            .padding(.bottom, 18)
+
+            VStack(spacing: 0) {
+                headerBar
+                Divider()
+
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if selectedSection != .seen {
+                            quickAddBar
+                        }
+
+                        checklistContainer
+                    }
+                    .padding(.horizontal, 28)
+                    .padding(.vertical, 20)
+                    .frame(maxWidth: 900, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                }
+            }
+            .background(Color(nsColor: .windowBackgroundColor))
         }
         .sheet(isPresented: $showSetupSheet) {
             SetupSheetView(state: state)
                 .frame(minWidth: 620, minHeight: 560)
         }
+        .confirmationDialog(
+            "Clear all items (including Seen) and re-sync?",
+            isPresented: $confirmClearResync,
+            titleVisibility: .visible
+        ) {
+            Button("Clear All & Re-sync", role: .destructive) {
+                Task { await state.clearAllAndResync() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removes all unread items, Seen items, and sync history, then immediately re-syncs from your current baseline date (\(state.report.trackingStartedAt.formatted(date: .abbreviated, time: .shortened))). Your selected groups, AI settings, and WhatsApp folder access stay intact.")
+        }
+        .sheet(item: $selectedItem) { item in
+            MessageDetailSheet(
+                item: item,
+                isSeenView: selectedSection == .seen,
+                onToggleRead: {
+                    Task {
+                        if selectedSection == .seen {
+                            await state.markAsUnread(item.id)
+                        } else {
+                            await state.markAsRead(item.id)
+                        }
+                        selectedItem = nil
+                    }
+                }
+            )
+            .frame(minWidth: 500, idealWidth: 560, minHeight: 360)
+        }
     }
 
     private var headerBar: some View {
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 10) {
-                    Text("WhatWeUpTo!")
-                        .font(.system(size: 26, weight: .bold, design: .rounded))
-                    Text("\(state.report.unreadFeedItems.count) unread")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(.indigo.opacity(0.25))
-                        .clipShape(Capsule())
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    showSideMenu.toggle()
                 }
-                Text("Tracking since \(state.report.trackingStartedAt.formatted(date: .abbreviated, time: .shortened)) • \(state.statusMessage)")
-                    .font(.caption)
+            } label: {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(showSideMenu ? "Hide menu" : "Show menu")
+
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(selectedSection.rawValue)
+                    .font(.system(size: 19, weight: .semibold))
+                Text("\(visibleItems.count)")
+                    .font(.subheadline)
+                    .foregroundStyle(.tertiary)
             }
 
             Spacer()
 
-            HStack(spacing: 8) {
-                Button {
-                    Task { await state.syncNow() }
-                } label: {
-                    Label(state.isSyncing ? "Syncing..." : "Sync", systemImage: "arrow.triangle.2.circlepath")
-                }
-                .glassPillButton()
-                .disabled(state.isSyncing)
-
-                Button("Demo") {
-                    Task { await state.loadDemo() }
-                }
-                .glassPillButton()
-
-                Button {
-                    state.toggleServer()
-                } label: {
-                    Label(state.serverRunning ? "Phone Live" : "Phone Web", systemImage: state.serverRunning ? "antenna.radiowaves.left.and.right" : "iphone")
-                }
-                .glassPillButton(tint: state.serverRunning ? .green : nil)
-
-                Button {
-                    showSetupSheet = true
-                } label: {
-                    Image(systemName: "slider.horizontal.3")
-                }
-                .glassPillButton()
-            }
-        }
-    }
-
-    private var filterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(ChecklistFilter.allCases) { filter in
-                    let isSelected = selectedFilter == filter
-                    let count = countForFilter(filter)
-                    Button {
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                            selectedFilter = filter
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(filter.rawValue)
-                            if count > 0 {
-                                Text("\(count)")
-                                    .font(.caption2.bold())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(.white.opacity(isSelected ? 0.25 : 0.12))
-                                    .clipShape(Capsule())
-                            }
-                        }
-                        .font(.subheadline.weight(.medium))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
+            if selectedSection != .seen {
+                Picker("Filter", selection: $selectedKind) {
+                    ForEach(KindFilter.allCases) { filter in
+                        Text(filter.rawValue).tag(filter)
                     }
-                    .buttonStyle(.plain)
-                    .liquidGlassCapsule(highlighted: isSelected)
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 310)
             }
-            .padding(.vertical, 2)
         }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var quickAddBar: some View {
         HStack(spacing: 10) {
-            Image(systemName: "plus.circle")
-                .foregroundStyle(.secondary)
-            TextField("Quick add personal reminder to checklist...", text: $quickTodoTitle)
+            Image(systemName: "plus")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.tertiary)
+            TextField("Add a reminder to \(selectedSection.rawValue.lowercased())...", text: $quickTodoTitle)
                 .textFieldStyle(.plain)
+                .font(.system(size: 13.5))
                 .onSubmit { submitQuickTodo() }
-            if !quickTodoTitle.isEmpty {
+            if !quickTodoTitle.trimmingCharacters(in: .whitespaces).isEmpty {
                 Button("Add") { submitQuickTodo() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .liquidGlassCard(cornerRadius: 14)
-    }
-
-    private var officialItems: [FeedItem] {
-        visibleItems.filter { $0.groupKind == .official }
-    }
-
-    private var unofficialItems: [FeedItem] {
-        visibleItems.filter { $0.groupKind == .unofficial }
-    }
-
-    private var checklistScroll: some View {
-        ScrollView {
-            if visibleItems.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: selectedFilter == .seen ? "tray" : "checkmark.seal")
-                        .font(.system(size: 38))
-                        .foregroundStyle(.secondary)
-                    Text(selectedFilter == .seen ? "No read items yet" : "All caught up!")
-                        .font(.headline)
-                    Text(selectedFilter == .seen
-                         ? "Items you click or mark as read move here."
-                         : "Unseen messages stay safely in your checklist until you mark them as read. Click Sync, Load Demo, or configure WhatsApp in Setup.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 420)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 64)
-                .liquidGlassCard(cornerRadius: 22)
-            } else {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    if !officialItems.isEmpty {
-                        groupSection(
-                            title: "Official",
-                            systemImage: "checkmark.shield.fill",
-                            tint: .cyan,
-                            items: officialItems
-                        )
-                    }
-                    if !unofficialItems.isEmpty {
-                        groupSection(
-                            title: "Unofficial",
-                            systemImage: "bubble.left.and.bubble.right.fill",
-                            tint: .purple,
-                            items: unofficialItems
-                        )
-                    }
-                }
-                .animation(.spring(response: 0.36, dampingFraction: 0.82), value: visibleItems.map(\.id))
-            }
-        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 
     @ViewBuilder
-    private func groupSection(title: String, systemImage: String, tint: Color, items: [FeedItem]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: systemImage)
-                    .foregroundStyle(tint)
+    private var checklistContainer: some View {
+        if visibleItems.isEmpty {
+            VStack(spacing: 8) {
+                Image(systemName: selectedSection == .seen ? "tray" : "checkmark.circle")
+                    .font(.system(size: 28, weight: .light))
+                    .foregroundStyle(.tertiary)
+                Text(emptyTitle)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(emptySubtitle)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 360)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 72)
+        } else if selectedSection == .seen {
+            rowList(items: visibleItems)
+        } else {
+            VStack(alignment: .leading, spacing: 20) {
+                if !importantItems.isEmpty {
+                    prioritySection(title: "Important", accent: .red, items: importantItems)
+                }
+                if !generalItems.isEmpty {
+                    prioritySection(title: "General", accent: .secondary, items: generalItems)
+                }
+            }
+            .animation(.easeInOut(duration: 0.22), value: visibleItems.map(\.id))
+        }
+    }
+
+    private func prioritySection(title: String, accent: Color, items: [FeedItem]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                if accent == .red {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 6, height: 6)
+                }
                 Text(title)
-                    .font(.headline)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
                 Text("\(items.count)")
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(tint.opacity(0.22))
-                    .foregroundStyle(tint)
-                    .clipShape(Capsule())
+                    .font(.system(size: 11.5).monospacedDigit())
+                    .foregroundStyle(.tertiary)
                 Spacer()
             }
             .padding(.horizontal, 4)
 
-            ForEach(items) { item in
-                ChecklistCard(
+            rowList(items: items)
+        }
+    }
+
+    private func rowList(items: [FeedItem]) -> some View {
+        LazyVStack(spacing: 0) {
+            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                ChecklistRow(
                     item: item,
-                    isSeenView: selectedFilter == .seen,
-                    onAction: {
+                    isSeenView: selectedSection == .seen,
+                    onOpenDetail: { selectedItem = item },
+                    onToggleRead: {
                         Task {
-                            if selectedFilter == .seen {
+                            if selectedSection == .seen {
                                 await state.markAsUnread(item.id)
                             } else {
                                 await state.markAsRead(item.id)
@@ -263,102 +315,546 @@ struct ContentView: View {
                         }
                     }
                 )
-                .transition(
-                    .asymmetric(
-                        insertion: .opacity.combined(with: .move(edge: .top)),
-                        removal: .opacity.combined(with: .move(edge: .trailing)).combined(with: .scale(scale: 0.94))
-                    )
-                )
+                .transition(.opacity.combined(with: .move(edge: .top)))
+
+                if idx < items.count - 1 {
+                    Divider()
+                        .padding(.leading, 44)
+                }
             }
         }
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var emptyTitle: String {
+        switch selectedSection {
+        case .seen: return "Nothing read yet"
+        case .official: return "All caught up in Official"
+        case .unofficial: return "All caught up in Unofficial"
+        }
+    }
+
+    private var emptySubtitle: String {
+        if selectedSection == .seen {
+            return "Messages you check off move here and can be restored anytime."
+        }
+        return "Unseen items stay here until you mark them as read. Use the menu to sync or adjust your baseline date."
     }
 
     private func submitQuickTodo() {
         let title = quickTodoTitle
         quickTodoTitle = ""
-        Task { await state.addManualTodo(title: title, subject: "Personal") }
+        let targetGroup: GroupKind = selectedSection == .unofficial ? .unofficial : .official
+        Task { await state.addManualTodo(title: title, subject: "Personal", group: targetGroup) }
+    }
+}
+
+struct SideMenuView: View {
+    @Binding var selectedSection: SidebarSection
+    let officialCount: Int
+    let unofficialCount: Int
+    let seenCount: Int
+    @Bindable var state: AppState
+    let onSelectSection: (SidebarSection) -> Void
+    let onOpenSettings: () -> Void
+    let onClearAndResync: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("WhatWeUpTo!")
+                .font(.system(size: 14, weight: .semibold))
+                .padding(.horizontal, 12)
+                .padding(.top, 16)
+                .padding(.bottom, 10)
+
+            ForEach(SidebarSection.allCases) { section in
+                let isSelected = selectedSection == section
+                let count = countFor(section)
+                Button {
+                    onSelectSection(section)
+                } label: {
+                    HStack(spacing: 9) {
+                        Image(systemName: section.icon)
+                            .font(.system(size: 13))
+                            .frame(width: 18)
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        Text(section.rawValue)
+                            .font(.system(size: 13.5, weight: isSelected ? .medium : .regular))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if count > 0 {
+                            Text("\(count)")
+                                .font(.system(size: 12, weight: .medium).monospacedDigit())
+                                .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(
+                        isSelected ? Color.primary.opacity(0.08) : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider()
+                .padding(.vertical, 10)
+
+            sidebarActionButton(
+                title: state.isSyncing ? "Syncing..." : "Sync",
+                icon: "arrow.clockwise",
+                accent: false,
+                isDisabled: state.isSyncing
+            ) {
+                Task { await state.syncNow() }
+            }
+
+            sidebarActionButton(
+                title: "Clear All & Re-sync",
+                icon: "arrow.counterclockwise",
+                accent: false,
+                isDisabled: state.isSyncing,
+                action: onClearAndResync
+            )
+
+            sidebarActionButton(
+                title: state.serverRunning ? "Phone Web Live" : "Phone Web",
+                icon: state.serverRunning ? "dot.radiowaves.left.and.right" : "iphone",
+                accent: state.serverRunning,
+                isDisabled: false
+            ) {
+                state.toggleServer()
+            }
+
+            sidebarActionButton(
+                title: "Settings",
+                icon: "gearshape",
+                accent: false,
+                isDisabled: false,
+                action: onOpenSettings
+            )
+
+            Spacer()
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Since \(state.report.trackingStartedAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                if !state.report.stats.providerUsed.isEmpty {
+                    Text(state.report.stats.providerUsed)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+                Text(state.statusMessage)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(2)
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 14)
+        }
+        .padding(.horizontal, 8)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Color(nsColor: .underPageBackgroundColor))
     }
 
-    private func countForFilter(_ filter: ChecklistFilter) -> Int {
-        switch filter {
-        case .all: return state.report.unreadFeedItems.count
-        case .seen: return state.report.readFeedItems.count
-        case .deadline, .todo, .update, .material:
-            guard let k = filter.kind else { return 0 }
-            return state.report.unreadFeedItems.filter { $0.kind == k }.count
+    private func sidebarActionButton(
+        title: String,
+        icon: String,
+        accent: Bool,
+        isDisabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                Image(systemName: icon)
+                    .font(.system(size: 13))
+                    .frame(width: 18)
+                    .foregroundStyle(accent ? Color.green : Color.secondary)
+                Text(title)
+                    .font(.system(size: 13))
+                    .foregroundStyle(accent ? Color.green : Color.primary)
+                Spacer()
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6.5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+    }
+
+    private func countFor(_ section: SidebarSection) -> Int {
+        switch section {
+        case .official: return officialCount
+        case .unofficial: return unofficialCount
+        case .seen: return seenCount
         }
     }
 }
 
-struct ChecklistCard: View {
+struct ChecklistRow: View {
     let item: FeedItem
     let isSeenView: Bool
-    let onAction: () -> Void
+    let onOpenDetail: () -> Void
+    let onToggleRead: () -> Void
     @State private var isHovering = false
 
-    var body: some View {
-        HStack(alignment: .top, spacing: 14) {
-            Button(action: onAction) {
-                Image(systemName: isSeenView ? "arrow.uturn.backward.circle.fill" : (isHovering ? "checkmark.circle.fill" : "circle"))
-                    .font(.system(size: 22))
-                    .foregroundStyle(isSeenView ? Color.secondary : (isHovering ? Color.green : Color.secondary))
-                    .contentTransition(.symbolEffect(.replace))
-            }
-            .buttonStyle(.plain)
-            .help(isSeenView ? "Restore to unread checklist" : "Mark as read & hide")
-
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    ChipBadge(text: item.kind.label, color: colorForKind(item.kind))
-                    ChipBadge(text: item.groupName, color: item.groupKind == .official ? .cyan : .purple)
-                    ChipBadge(text: item.subject, color: .indigo)
-
-                    Spacer()
-
-                    if let due = item.dueText, !due.isEmpty {
-                        Text("Due: \(due)")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.orange)
-                    }
-                }
-
-                Text(item.title)
-                    .font(.headline)
-                    .strikethrough(isSeenView)
-
-                if !item.details.isEmpty {
-                    Text(item.details)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
-                }
-
-                if let link = item.urlOrAttachment, let url = URL(string: link), link.hasPrefix("http") {
-                    Link(link, destination: url)
-                        .font(.caption)
-                } else if let file = item.urlOrAttachment, !file.isEmpty {
-                    Text(file)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                }
+    private var cleanPreview: String? {
+        let trimmed = item.details.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let due = item.dueText?.trimmingCharacters(in: .whitespacesAndNewlines), !due.isEmpty {
+            let low = trimmed.lowercased()
+            if low == "deadline: \(due.lowercased())" || low == "due: \(due.lowercased())" || low == due.lowercased() {
+                return nil
             }
         }
-        .padding(16)
-        .liquidGlassCard(cornerRadius: 18)
+        if trimmed.caseInsensitiveCompare(item.title) == .orderedSame {
+            return nil
+        }
+        return trimmed
+    }
+
+    private var showSubject: Bool {
+        let s = item.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !s.isEmpty && s.caseInsensitiveCompare("General") != .orderedSame && s.count <= 24
+    }
+
+    private var isPDF: Bool {
+        (item.urlOrAttachment?.lowercased().hasSuffix(".pdf") == true) ||
+        (item.fullMessage?.contains("[PDF Notice:") == true)
+    }
+
+    private var kindDisplayLabel: String {
+        switch item.kind {
+        case .deadline, .todo: return "Task"
+        case .update: return "Update"
+        case .material: return "Material"
+        }
+    }
+
+    private var followUpCount: Int {
+        item.reminderCount ?? item.relatedMessages?.count ?? 0
+    }
+
+    private var previousDueText: String? {
+        item.dateHistory?.first?.previousDueText
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Button(action: onToggleRead) {
+                Image(systemName: isSeenView ? "checkmark.circle.fill" : (isHovering ? "checkmark.circle" : "circle"))
+                    .font(.system(size: 18, weight: .regular))
+                    .foregroundStyle(isSeenView ? Color.secondary : (isHovering ? Color.accentColor : Color.secondary.opacity(0.65)))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .padding(.top, 1)
+            .help(isSeenView ? "Restore to unread" : "Mark as read")
+
+            Button(action: onOpenDetail) {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.title)
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundStyle(isSeenView ? .secondary : .primary)
+                            .strikethrough(isSeenView)
+                            .multilineTextAlignment(.leading)
+
+                        if let preview = cleanPreview {
+                            Text(preview)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+
+                        HStack(spacing: 8) {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(dotColor(for: item))
+                                    .frame(width: 6, height: 6)
+                                Text(kindDisplayLabel)
+                            }
+
+                            if followUpCount > 0 {
+                                Text("·")
+                                Text(followUpCount == 1 ? "Reminder" : "Reminder · \(followUpCount + 1) msgs")
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            if showSubject {
+                                Text("·")
+                                Text(item.subject)
+                            }
+
+                            if isPDF {
+                                Text("·")
+                                Label("PDF", systemImage: "doc.text")
+                            }
+                        }
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.tertiary)
+                    }
+
+                    Spacer(minLength: 12)
+
+                    HStack(alignment: .top, spacing: 6) {
+                        VStack(alignment: .trailing, spacing: 2) {
+                            if let due = item.dueText, !due.isEmpty {
+                                Text(due)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(.orange)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                if let prevDue = previousDueText, !prevDue.isEmpty {
+                                    Text("was \(prevDue)")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.tertiary)
+                                        .strikethrough()
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                            } else {
+                                Text(item.timestamp.formatted(date: .abbreviated, time: .omitted))
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .opacity(isHovering ? 1 : 0)
+                            .padding(.top, 2)
+                    }
+                    .padding(.top, 2)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(isHovering ? Color.primary.opacity(0.03) : Color.clear)
         .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.15)) {
+            withAnimation(.easeInOut(duration: 0.12)) {
                 isHovering = hovering
             }
         }
     }
 
-    private func colorForKind(_ kind: FeedItemKind) -> Color {
-        switch kind {
-        case .deadline: return .orange
-        case .todo: return .green
-        case .update: return .blue
+    private func dotColor(for item: FeedItem) -> Color {
+        if item.isImportantSection { return .orange }
+        switch item.kind {
+        case .deadline, .todo: return .blue
+        case .update: return .secondary
         case .material: return .teal
         }
+    }
+}
+
+struct MessageDetailSheet: View {
+    let item: FeedItem
+    let isSeenView: Bool
+    let onToggleRead: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var bodyText: String {
+        if let full = item.fullMessage?.trimmingCharacters(in: .whitespacesAndNewlines), !full.isEmpty {
+            return full
+        }
+        if !item.details.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return item.details
+        }
+        return item.title
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(item.kind == .deadline || item.kind == .todo ? "Task" : item.kind.label)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Text("·  \(item.isImportantSection ? "Important" : "General")")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(item.isImportantSection ? Color.orange : Color.secondary)
+                        if let count = item.reminderCount, count > 0 {
+                            Text("·  Reminder")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        if let due = item.dueText, !due.isEmpty {
+                            Text("·  Due \(due)")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    Text(item.title)
+                        .font(.system(size: 18, weight: .semibold))
+                        .textSelection(.enabled)
+                }
+                Spacer()
+                Button("Close") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(20)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let due = item.dueText, !due.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Due \(due)")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.orange)
+                            if let basis = item.dueBasis, !basis.isEmpty {
+                                Text(basis)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 12) {
+                        Label(item.sender, systemImage: "person")
+                        Label(item.groupName, systemImage: "bubble.left")
+                        Label("Sent \(item.timestamp.formatted(date: .abbreviated, time: .shortened))", systemImage: "clock")
+                    }
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text((item.reminderCount ?? 0) > 0 ? "Latest Message (Reminder)" : "Full Message")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(.tertiary)
+                            .textCase(.uppercase)
+
+                        Text(bodyText)
+                            .font(.system(size: 13.5))
+                            .lineSpacing(4)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(14)
+                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                            )
+                    }
+
+                    if let changes = item.dateHistory, !changes.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Date Change History")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .textCase(.uppercase)
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(changes) { entry in
+                                    HStack(spacing: 8) {
+                                        Text(entry.reason)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(.orange)
+                                        Text("\(entry.previousDueText) → \(entry.newDueText)")
+                                            .font(.system(size: 12.5))
+                                        Spacer()
+                                        Text(entry.changedAt.formatted(date: .abbreviated, time: .shortened))
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(.tertiary)
+                                    }
+                                }
+                            }
+                            .padding(12)
+                            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                            )
+                        }
+                    }
+
+                    if let related = item.relatedMessages, !related.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Earlier Messages (\(related.count))")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .textCase(.uppercase)
+
+                            VStack(alignment: .leading, spacing: 10) {
+                                ForEach(related) { msg in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack(spacing: 8) {
+                                            Text(msg.sender)
+                                                .font(.system(size: 11.5, weight: .medium))
+                                            Text("·  \(msg.timestamp.formatted(date: .abbreviated, time: .shortened))")
+                                                .font(.system(size: 11))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        Text(msg.text)
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(12)
+                                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if let link = item.urlOrAttachment, !link.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Link / Attachment")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(.tertiary)
+                                .textCase(.uppercase)
+
+                            if let url = URL(string: link), link.hasPrefix("http") {
+                                Link(link, destination: url)
+                                    .font(.system(size: 13))
+                            } else {
+                                Label(link, systemImage: link.lowercased().hasSuffix(".pdf") ? "doc.text" : "paperclip")
+                                    .font(.system(size: 13))
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                }
+                .padding(20)
+            }
+
+            Divider()
+
+            HStack {
+                Spacer()
+                Button(isSeenView ? "Restore to Unread" : "Mark as Read") {
+                    onToggleRead()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 }
 
@@ -368,6 +864,7 @@ struct SetupSheetView: View {
     @State private var pickingGroup: GroupKind?
     @State private var groupSearchText = ""
     @State private var customBaselineDate = Date()
+    @State private var confirmClearData = false
 
     private var enabledGroupCount: Int {
         state.config.monitoredGroups.filter(\.isEnabled).count
@@ -382,7 +879,7 @@ struct SetupSheetView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("WhatsApp Automated Connection (Folder-Only Access)") {
+                Section("WhatsApp Connection (Folder-Only Access)") {
                     Text(state.whatsappStatus.summaryText)
                         .font(.caption)
                         .foregroundStyle(state.whatsappStatus.isReady ? .green : .orange)
@@ -478,7 +975,7 @@ struct SetupSheetView: View {
                     }
                 }
 
-                Section("AI Engine (Mac Local vs Gemini)") {
+                Section("AI Engine (Mac Local vs Cloud)") {
                     Picker("AI Provider", selection: $state.config.provider) {
                         ForEach(LLMProvider.allCases) { provider in
                             Text(provider.displayName).tag(provider)
@@ -501,7 +998,7 @@ struct SetupSheetView: View {
                 }
 
                 Section("Phone Website / PWA Sharing") {
-                    Toggle("Run Glass Web Server (Port \(state.serverPort))", isOn: Binding(
+                    Toggle("Run Web Server (Port \(state.serverPort))", isOn: Binding(
                         get: { state.serverRunning },
                         set: { _ in state.toggleServer() }
                     ))
@@ -510,10 +1007,13 @@ struct SetupSheetView: View {
                     }
                 }
 
-                Section("Manual .txt Import Fallback") {
+                Section("Manual Import (.txt or .pdf Notices)") {
+                    Text("WhatsApp PDF notices in your authorized folder are scanned automatically using PDFKit (+ Vision OCR for scanned PDFs). You can also import a .txt chat export or .pdf notice below.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     HStack {
-                        Button("Import Official .txt") { pickingGroup = .official }
-                        Button("Import Unofficial .txt") { pickingGroup = .unofficial }
+                        Button("Import Official .txt / .pdf") { pickingGroup = .official }
+                        Button("Import Unofficial .txt / .pdf") { pickingGroup = .unofficial }
                     }
                     if !state.officialDraft.isEmpty || !state.unofficialDraft.isEmpty {
                         Button("Analyze Selected Files") {
@@ -524,9 +1024,34 @@ struct SetupSheetView: View {
                     LabeledContent("Official Inbox Folder", value: state.inboxOfficialPath)
                     LabeledContent("Unofficial Inbox Folder", value: state.inboxUnofficialPath)
                 }
+
+                Section("Data Management") {
+                    Text("Removes all unread items, Seen items, and sync history, then immediately re-syncs from your current baseline date so old checkboxes don't repeat after updates. Selected groups, AI settings, and WhatsApp folder access are kept.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Clear All & Re-sync…", role: .destructive) {
+                        confirmClearData = true
+                    }
+                    .disabled(state.isSyncing)
+                }
             }
             .formStyle(.grouped)
-            .navigationTitle("WhatWeUpTo! Setup")
+            .navigationTitle("Settings")
+            .confirmationDialog(
+                "Clear all items (including Seen) and re-sync?",
+                isPresented: $confirmClearData,
+                titleVisibility: .visible
+            ) {
+                Button("Clear All & Re-sync", role: .destructive) {
+                    Task {
+                        dismiss()
+                        await state.clearAllAndResync()
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Clears unread, Seen, and sync history, then re-syncs fresh from \(state.report.trackingStartedAt.formatted(date: .abbreviated, time: .shortened)). Your groups, AI settings, and folder permission stay intact.")
+            }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") {
@@ -546,124 +1071,11 @@ struct SetupSheetView: View {
         }
         .fileImporter(
             isPresented: Binding(get: { pickingGroup != nil }, set: { if !$0 { pickingGroup = nil } }),
-            allowedContentTypes: [.plainText]
+            allowedContentTypes: [.plainText, .pdf]
         ) { result in
             guard let group = pickingGroup, case .success(let url) = result else { return }
-            let access = url.startAccessingSecurityScopedResource()
-            defer { if access { url.stopAccessingSecurityScopedResource() } }
-            if let text = try? String(contentsOf: url, encoding: .utf8) {
-                if group == .official { state.officialDraft = text }
-                else { state.unofficialDraft = text }
-            }
             pickingGroup = nil
+            Task { await state.importNoticeFile(url: url, group: group) }
         }
-    }
-}
-
-struct AmbientGlassBackground: View {
-    var body: some View {
-        ZStack {
-            LinearGradient(
-                colors: [
-                    Color(red: 0.05, green: 0.07, blue: 0.14),
-                    Color(red: 0.08, green: 0.10, blue: 0.20),
-                    Color(red: 0.04, green: 0.06, blue: 0.11)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            Circle()
-                .fill(Color.indigo.opacity(0.28))
-                .frame(width: 440, height: 440)
-                .blur(radius: 90)
-                .offset(x: -220, y: -180)
-            Circle()
-                .fill(Color.cyan.opacity(0.20))
-                .frame(width: 380, height: 380)
-                .blur(radius: 90)
-                .offset(x: 240, y: 140)
-        }
-        .ignoresSafeArea()
-    }
-}
-
-struct ChipBadge: View {
-    let text: String
-    let color: Color
-
-    var body: some View {
-        Text(text)
-            .font(.caption2.bold())
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(color.opacity(0.2))
-            .foregroundStyle(color)
-            .clipShape(Capsule())
-    }
-}
-
-extension View {
-    @ViewBuilder
-    func liquidGlassCard(cornerRadius: CGFloat) -> some View {
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, iOS 26.0, *) {
-            self
-                .glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
-        } else {
-            self
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .stroke(.white.opacity(0.16), lineWidth: 1)
-                )
-        }
-        #else
-        self
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(.white.opacity(0.16), lineWidth: 1)
-            )
-        #endif
-    }
-
-    @ViewBuilder
-    func liquidGlassCapsule(highlighted: Bool = false) -> some View {
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, iOS 26.0, *) {
-            if highlighted {
-                self.glassEffect(.regular.tint(.indigo.opacity(0.55)).interactive(), in: .capsule)
-            } else {
-                self.glassEffect(.regular.interactive(), in: .capsule)
-            }
-        } else {
-            self
-                .background(highlighted ? Color.indigo.opacity(0.4) : Color.white.opacity(0.08), in: Capsule())
-                .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 1))
-        }
-        #else
-        self
-            .background(highlighted ? Color.indigo.opacity(0.4) : Color.white.opacity(0.08), in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.16), lineWidth: 1))
-        #endif
-    }
-
-    @ViewBuilder
-    func glassPillButton(tint: Color? = nil) -> some View {
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, iOS 26.0, *) {
-            if let tint {
-                self
-                    .buttonStyle(.glassProminent)
-                    .tint(tint)
-            } else {
-                self.buttonStyle(.glass)
-            }
-        } else {
-            self.buttonStyle(.bordered)
-        }
-        #else
-        self.buttonStyle(.bordered)
-        #endif
     }
 }
