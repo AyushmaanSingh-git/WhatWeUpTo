@@ -20,7 +20,7 @@ public struct LLMExtractor: Sendable {
         baseline: AnalysisReport,
         config: LLMConfig
     ) async -> AnalysisReport {
-        guard config.provider != .localOnly, !signals.isEmpty else {
+        guard config.provider != .localOnly, !baseline.feedItems.isEmpty else {
             return baseline
         }
 
@@ -28,81 +28,202 @@ public struct LLMExtractor: Sendable {
             return baseline
         }
 
-        let prompt = buildPrompt(signals: Array(signals.prefix(120)))
-
-        do {
-            let rawJSON: String
-            switch config.provider {
-            case .localOnly:
-                return baseline
-            case .appleLocal:
-                rawJSON = try await callAppleLocal(prompt: prompt)
-            case .openAI:
-                rawJSON = try await callOpenAI(prompt: prompt, config: config)
-            case .anthropic:
-                rawJSON = try await callAnthropic(prompt: prompt, config: config)
-            case .gemini:
-                rawJSON = try await callGemini(prompt: prompt, config: config)
-            }
-
-            if let parsed = decodeLLMJSON(rawJSON) {
-                return merge(llmPayload: parsed, into: baseline, provider: config.provider)
-            }
-        } catch {
-            // Gracefully fall back to local baseline while recording fallback reason
-            var updated = baseline
-            updated.stats.providerUsed = "\(config.provider.displayName) (Fallback -> Offline Rules)"
-            return updated
+        switch config.provider {
+        case .localOnly:
+            return baseline
+        case .appleLocal:
+            return await enhanceWithAppleLocal(baseline: baseline)
+        case .openAI, .anthropic, .gemini:
+            return await enhanceWithCloudLLM(baseline: baseline, config: config)
         }
-
-        return baseline
     }
 
-    private func callAppleLocal(prompt: String) async throws -> String {
+    // MARK: - Apple On-Device FoundationModels (Per-Item, Never Overflows Context Window)
+
+    private func enhanceWithAppleLocal(baseline: AnalysisReport) async -> AnalysisReport {
         #if canImport(FoundationModels)
         if #available(macOS 26.0, iOS 26.0, *) {
             guard SystemLanguageModel.default.availability == .available else {
-                throw NSError(domain: "WhatWeUptoLLM", code: 1, userInfo: [NSLocalizedDescriptionKey: "Apple Intelligence not available on this device"])
+                var fallback = baseline
+                fallback.stats.providerUsed = "Apple Local AI Unavailable (Offline Rules)"
+                return fallback
             }
-            let session = LanguageModelSession(
-                instructions: "You are WhatWeUpTo!, an academic WhatsApp group analyzer. Output strict JSON matching the requested schema without markdown fences."
-            )
-            let response = try await session.respond(to: prompt)
-            return response.content
+
+            var updated = baseline
+            var successCount = 0
+            let total = updated.feedItems.count
+
+            let sentFormatter = DateFormatter()
+            sentFormatter.locale = Locale(identifier: "en_GB")
+            sentFormatter.dateFormat = "d MMM yyyy, HH:mm"
+
+            for idx in updated.feedItems.indices {
+                let item = updated.feedItems[idx]
+                let raw = (item.fullMessage ?? item.details).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !raw.isEmpty else { continue }
+
+                let bodySnippet = cleanForPrompt(raw, maxLength: 1800)
+                let sentStr = sentFormatter.string(from: item.timestamp)
+                let dueLine = item.dueText.map { "Resolved deadline (relative to sent date): \($0)" } ?? "No explicit deadline detected."
+
+                let prompt = """
+                Message sent on: \(sentStr)
+                \(dueLine)
+                Type: \(item.kind.label)
+                Message:
+                \(bodySnippet)
+                """
+
+                do {
+                    let session = LanguageModelSession(
+                        instructions: """
+                        You summarize student WhatsApp notices into clean checklist entries.
+                        Rules:
+                        - title: concise 4 to 9 word summary of the main point or action. Never start with "Dear students", "Reminder", asterisks, or "[PDF Notice]". Do not copy the first sentence verbatim.
+                        - summary: one concise sentence with key details (time, portal, file naming, or action).
+                        - subject: 1 to 2 word course code or short tag (e.g., TCS 101, PCS 154, PME-153, DBMS, Exam, General).
+                        - tone: "strict" if urgent, mandatory, firm, warning, exam, cancellation, or states consequences; otherwise "normal".
+                        """
+                    )
+                    let result = try await session.respond(to: prompt, generating: SummarizedCard.self)
+                    let cleanTitle = sanitizeTitle(result.content.title, fallback: item.title)
+                    let cleanSummary = result.content.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cleanSubject = shortSubject(result.content.subject)
+                    let cleanTone: MessageTone = result.content.tone.lowercased().contains("strict") ? .strict : .normal
+
+                    updated.feedItems[idx].title = cleanTitle
+                    if !cleanSummary.isEmpty {
+                        updated.feedItems[idx].details = cleanSummary
+                    }
+                    if cleanSubject != "General" || updated.feedItems[idx].subject == "General" {
+                        updated.feedItems[idx].subject = cleanSubject
+                    }
+                    applyTone(cleanTone, to: &updated.feedItems[idx])
+                    successCount += 1
+                } catch {
+                    // Keep the clean deterministic baseline for this item and continue with remaining items.
+                    continue
+                }
+            }
+
+            updated.feedItems = EventConsolidator().consolidate(updated.feedItems)
+            if successCount == 0 {
+                updated.stats.providerUsed = "Apple Local AI (Fallback -> Offline Rules)"
+            } else if successCount == total {
+                updated.stats.providerUsed = "Apple Local AI"
+            } else {
+                updated.stats.providerUsed = "Apple Local AI (\(successCount)/\(total))"
+            }
+            updated.stats.lastAnalyzedAt = Date()
+            return updated
         }
         #endif
-        throw NSError(domain: "WhatWeUptoLLM", code: 2, userInfo: [NSLocalizedDescriptionKey: "Apple FoundationModels requires macOS 26+"])
+        var fallback = baseline
+        fallback.stats.providerUsed = "Offline Rules (macOS 26+ needed)"
+        return fallback
     }
 
-    private func buildPrompt(signals: [FilteredMessage]) -> String {
-        let lines = signals.map { item -> String in
-            let msg = item.message
-            return "[\(msg.group.rawValue.uppercased()) | \(msg.rawTimestamp) | \(msg.sender)]: \(msg.text)"
+    // MARK: - Cloud LLM Enhancement (Batched Per 12 Items, Preserves Sent-Date Math & Metadata)
+
+    private func enhanceWithCloudLLM(baseline: AnalysisReport, config: LLMConfig) async -> AnalysisReport {
+        var updated = baseline
+        let batchSize = 12
+        var successCount = 0
+
+        let sentFormatter = DateFormatter()
+        sentFormatter.locale = Locale(identifier: "en_GB")
+        sentFormatter.dateFormat = "d MMM yyyy, HH:mm"
+
+        var start = 0
+        while start < updated.feedItems.count {
+            let end = min(start + batchSize, updated.feedItems.count)
+            let slice = Array(updated.feedItems[start..<end])
+            let prompt = buildCloudBatchPrompt(items: slice, sentFormatter: sentFormatter)
+
+            do {
+                let rawJSON: String
+                switch config.provider {
+                case .openAI:
+                    rawJSON = try await callOpenAI(prompt: prompt, config: config)
+                case .anthropic:
+                    rawJSON = try await callAnthropic(prompt: prompt, config: config)
+                case .gemini:
+                    rawJSON = try await callGemini(prompt: prompt, config: config)
+                case .appleLocal, .localOnly:
+                    return updated
+                }
+
+                if let decoded = decodeBatchJSON(rawJSON) {
+                    let byID = Dictionary(uniqueKeysWithValues: decoded.items.map { ($0.id, $0) })
+                    for idx in start..<end {
+                        let item = updated.feedItems[idx]
+                        guard let patch = byID[item.id] else { continue }
+                        updated.feedItems[idx].title = sanitizeTitle(patch.title, fallback: item.title)
+                        if let sum = patch.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !sum.isEmpty {
+                            updated.feedItems[idx].details = sum
+                        }
+                        if let sub = patch.subject {
+                            let short = shortSubject(sub)
+                            if short != "General" || item.subject == "General" {
+                                updated.feedItems[idx].subject = short
+                            }
+                        }
+                        if let rawTone = patch.tone?.lowercased() {
+                            applyTone(rawTone.contains("strict") ? .strict : .normal, to: &updated.feedItems[idx])
+                        }
+                        successCount += 1
+                    }
+                }
+            } catch {
+                // Keep baseline for failed batch and continue
+            }
+
+            start = end
+        }
+
+        updated.feedItems = EventConsolidator().consolidate(updated.feedItems)
+        if successCount == 0 {
+            updated.stats.providerUsed = "\(config.provider.displayName) (Fallback -> Offline Rules)"
+        } else if successCount == updated.feedItems.count {
+            updated.stats.providerUsed = config.provider.displayName
+        } else {
+            updated.stats.providerUsed = "\(config.provider.displayName) (\(successCount)/\(updated.feedItems.count))"
+        }
+        updated.stats.lastAnalyzedAt = Date()
+        return updated
+    }
+
+    private func buildCloudBatchPrompt(items: [FeedItem], sentFormatter: DateFormatter) -> String {
+        let entries = items.map { item -> String in
+            let sentStr = sentFormatter.string(from: item.timestamp)
+            let dueLine = item.dueText.map { "Resolved deadline (relative to sent date): \($0)" } ?? "No deadline"
+            let snippet = cleanForPrompt(item.fullMessage ?? item.details, maxLength: 1000)
+            return """
+            - id: "\(item.id)"
+              sent: "\(sentStr)"
+              due: "\(dueLine)"
+              text: "\(snippet.replacingOccurrences(of: "\"", with: "'"))"
+            """
         }.joined(separator: "\n")
 
         return """
-        You are WhatWeUpto, an academic WhatsApp group analyzer.
-        Below are pre-filtered messages from two student WhatsApp groups:
-        - OFFICIAL: faculty/CR announcements
-        - UNOFFICIAL: student group where banter was already stripped, leaving potential deadlines, leaked exam tips, class cancellations, or study links.
-
-        Extract ONLY genuinely important, actionable items and return STRICT valid JSON (no markdown fences) matching this exact schema:
-        {
-          "todos": [{"title": "string", "details": "string", "subject": "string", "priority": "low|medium|high|critical", "dueDateISO": "YYYY-MM-DD or null", "sourceGroup": "official|unofficial", "sender": "string"}],
-          "deadlines": [{"title": "string", "subject": "string", "dueText": "string", "category": "Exam|Assignment|Quiz|Viva|Lab|Admin", "priority": "low|medium|high|critical", "sourceGroup": "official|unofficial", "sourceExcerpt": "string"}],
-          "updates": [{"title": "string", "summary": "string", "category": "Schedule|Venue|Notice|Exam Info|Class Tip", "subject": "string", "sourceGroup": "official|unofficial", "sender": "string", "isImportant": true}],
-          "studyMaterials": [{"title": "string", "subject": "string", "materialType": "PDF|Slides|Drive|Video|Notes|PYQ|Code|Link", "urlOrAttachment": "string", "contextNote": "string", "sourceGroup": "official|unofficial", "sharedBy": "string"}]
-        }
+        Summarize each student WhatsApp notice below into a concise checklist heading.
+        Return STRICT valid JSON (no markdown fences) matching:
+        {"items": [{"id": "exact-id", "title": "4-9 word summarized heading", "summary": "one short key-details sentence", "subject": "1-2 word course code or tag", "tone": "strict|normal"}]}
 
         Rules:
-        - Ignore any remaining jokes, greetings, or chatter.
-        - Deduplicate across OFFICIAL and UNOFFICIAL (prefer OFFICIAL when both mention the same event).
-        - Keep titles crisp and student-friendly.
+        - NEVER copy greetings ("Dear students"), "Reminder", asterisks, or "[PDF Notice: ...]" into title.
+        - Summarize the actual action/point instead of slicing the start of the message.
+        - Treat words like "today" and "tomorrow" strictly relative to the item's `sent` date.
+        - Keep `subject` 1-2 words max (e.g., "TCS 101", "PCS 154", "DBMS", "Exam", "General").
+        - Set `tone` to "strict" if wording is urgent, mandatory, firm, exam-related, cancellation, or warns of consequences; otherwise "normal".
 
-        MESSAGES:
-        \(lines)
+        NOTICES:
+        \(entries)
         """
     }
+
+    // MARK: - HTTP Clients
 
     private func callOpenAI(prompt: String, config: LLMConfig) async throws -> String {
         let endpoint = config.customEndpoint.isEmpty
@@ -205,51 +326,29 @@ public struct LLMExtractor: Sendable {
         }
     }
 
-    private struct LLMPayload: Decodable {
-        struct TodoDTO: Decodable {
-            let title: String
-            let details: String?
-            let subject: String?
-            let priority: String?
-            let dueDateISO: String?
-            let sourceGroup: String?
-            let sender: String?
-        }
-        struct DeadlineDTO: Decodable {
-            let title: String
-            let subject: String?
-            let dueText: String
-            let category: String?
-            let priority: String?
-            let sourceGroup: String?
-            let sourceExcerpt: String?
-        }
-        struct UpdateDTO: Decodable {
-            let title: String
-            let summary: String
-            let category: String?
-            let subject: String?
-            let sourceGroup: String?
-            let sender: String?
-            let isImportant: Bool?
-        }
-        struct MaterialDTO: Decodable {
-            let title: String
-            let subject: String?
-            let materialType: String?
-            let urlOrAttachment: String
-            let contextNote: String?
-            let sourceGroup: String?
-            let sharedBy: String?
-        }
+    // MARK: - Helpers
 
-        let todos: [TodoDTO]?
-        let deadlines: [DeadlineDTO]?
-        let updates: [UpdateDTO]?
-        let studyMaterials: [MaterialDTO]?
+    private struct BatchPayload: Decodable {
+        struct PatchItem: Decodable {
+            let id: String
+            let title: String
+            let summary: String?
+            let subject: String?
+            let tone: String?
+        }
+        let items: [PatchItem]
     }
 
-    private func decodeLLMJSON(_ raw: String) -> LLMPayload? {
+    private func applyTone(_ tone: MessageTone, to item: inout FeedItem) {
+        item.tone = tone
+        if tone == .strict {
+            item.priority = max(item.priority, .high)
+        } else if item.priority == .high {
+            item.priority = .medium
+        }
+    }
+
+    private func decodeBatchJSON(_ raw: String) -> BatchPayload? {
         let stripped = raw
             .replacingOccurrences(of: "```json", with: "")
             .replacingOccurrences(of: "```", with: "")
@@ -259,153 +358,58 @@ public struct LLMExtractor: Sendable {
               let end = stripped.lastIndex(of: "}") else {
             return nil
         }
-        let jsonString = String(stripped[start...end])
-        guard let data = jsonString.data(using: .utf8) else { return nil }
-        return try? JSONDecoder().decode(LLMPayload.self, from: data)
+        guard let data = String(stripped[start...end]).data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(BatchPayload.self, from: data)
     }
 
-    private func merge(llmPayload: LLMPayload, into baseline: AnalysisReport, provider: LLMProvider) -> AnalysisReport {
-        var result = baseline
-        let parser = WhatsAppParser()
-        let isoParser = ISO8601DateFormatter()
+    private func cleanForPrompt(_ text: String, maxLength: Int) -> String {
+        var s = text
+            .replacingOccurrences(of: #"\[PDF Notice:[^\]]*\]"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\[PDF Attachment:[^\]]*\]"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.count > maxLength {
+            let idx = s.index(s.startIndex, offsetBy: maxLength)
+            s = String(s[..<idx])
+        }
+        return s
+    }
 
-        if let dtoTodos = llmPayload.todos, !dtoTodos.isEmpty {
-            result.todos = dtoTodos.map { dto in
-                let group = GroupKind(rawValue: dto.sourceGroup?.lowercased() ?? "official") ?? .official
-                let priority = Priority(rawValue: dto.priority?.lowercased() ?? "medium") ?? .medium
-                return TodoItem(
-                    id: "todo-\(parser.stableHash("\(dto.subject ?? "")|\(dto.title)"))",
-                    title: dto.title,
-                    details: dto.details ?? "",
-                    subject: dto.subject ?? "General",
-                    priority: priority,
-                    dueDateISO: dto.dueDateISO,
-                    isCompleted: false,
-                    sourceGroup: group,
-                    sender: dto.sender ?? "Class Group",
-                    createdAt: Date()
-                )
-            }
-        }
+    private func sanitizeTitle(_ raw: String, fallback: String) -> String {
+        let cleaned = raw
+            .replacingOccurrences(of: #"[*_~"`]+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\[PDF Notice:[^\]]*\]"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".:-")))
+        guard cleaned.count >= 4 else { return fallback }
+        return cleaned
+    }
 
-        if let dtoDeadlines = llmPayload.deadlines, !dtoDeadlines.isEmpty {
-            result.deadlines = dtoDeadlines.map { dto in
-                let group = GroupKind(rawValue: dto.sourceGroup?.lowercased() ?? "official") ?? .official
-                let priority = Priority(rawValue: dto.priority?.lowercased() ?? "high") ?? .high
-                return DeadlineItem(
-                    id: "dl-\(parser.stableHash("\(dto.subject ?? "")|\(dto.title)|\(dto.dueText)"))",
-                    title: dto.title,
-                    subject: dto.subject ?? "General",
-                    dueText: dto.dueText,
-                    dueDate: isoParser.date(from: dto.dueText),
-                    category: dto.category ?? "Assignment",
-                    priority: priority,
-                    sourceGroup: group,
-                    sourceExcerpt: dto.sourceExcerpt ?? dto.title
-                )
-            }
+    private func shortSubject(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "General" }
+        let words = trimmed.split(separator: " ")
+        if words.count <= 3 && trimmed.count <= 24 {
+            return trimmed
         }
-
-        if let dtoUpdates = llmPayload.updates, !dtoUpdates.isEmpty {
-            result.updates = dtoUpdates.map { dto in
-                let group = GroupKind(rawValue: dto.sourceGroup?.lowercased() ?? "official") ?? .official
-                return ClassUpdate(
-                    id: "upd-\(parser.stableHash("\(dto.title)|\(dto.summary)"))",
-                    title: dto.title,
-                    summary: dto.summary,
-                    category: dto.category ?? "Notice",
-                    subject: dto.subject ?? "General",
-                    sourceGroup: group,
-                    sender: dto.sender ?? "Class Group",
-                    timestamp: Date(),
-                    isImportant: dto.isImportant ?? true
-                )
-            }
-        }
-
-        if let dtoMaterials = llmPayload.studyMaterials, !dtoMaterials.isEmpty {
-            result.studyMaterials = dtoMaterials.map { dto in
-                let group = GroupKind(rawValue: dto.sourceGroup?.lowercased() ?? "unofficial") ?? .unofficial
-                return StudyMaterial(
-                    id: "mat-\(parser.stableHash(dto.urlOrAttachment))",
-                    title: dto.title,
-                    subject: dto.subject ?? "General",
-                    materialType: dto.materialType ?? "Link",
-                    urlOrAttachment: dto.urlOrAttachment,
-                    contextNote: dto.contextNote ?? "",
-                    sourceGroup: group,
-                    sharedBy: dto.sharedBy ?? "Classmate",
-                    timestamp: Date()
-                )
-            }
-        }
-
-        var rebuiltFeed: [FeedItem] = []
-        for dl in result.deadlines {
-            rebuiltFeed.append(FeedItem(
-                id: dl.id,
-                kind: .deadline,
-                title: dl.title,
-                details: dl.sourceExcerpt,
-                subject: dl.subject,
-                priority: dl.priority,
-                dueText: dl.dueText,
-                dueDate: dl.dueDate,
-                groupName: dl.sourceGroup.displayName,
-                groupKind: dl.sourceGroup,
-                sender: "Class Group",
-                timestamp: Date()
-            ))
-        }
-        for todo in result.todos {
-            rebuiltFeed.append(FeedItem(
-                id: todo.id,
-                kind: .todo,
-                title: todo.title,
-                details: todo.details,
-                subject: todo.subject,
-                priority: todo.priority,
-                groupName: todo.sourceGroup.displayName,
-                groupKind: todo.sourceGroup,
-                sender: todo.sender,
-                timestamp: todo.createdAt
-            ))
-        }
-        for upd in result.updates {
-            rebuiltFeed.append(FeedItem(
-                id: upd.id,
-                kind: .update,
-                title: upd.title,
-                details: upd.summary,
-                subject: upd.subject,
-                priority: upd.isImportant ? .high : .medium,
-                groupName: upd.sourceGroup.displayName,
-                groupKind: upd.sourceGroup,
-                sender: upd.sender,
-                timestamp: upd.timestamp
-            ))
-        }
-        for mat in result.studyMaterials {
-            rebuiltFeed.append(FeedItem(
-                id: mat.id,
-                kind: .material,
-                title: mat.title,
-                details: mat.contextNote,
-                subject: mat.subject,
-                priority: .medium,
-                urlOrAttachment: mat.urlOrAttachment,
-                groupName: mat.sourceGroup.displayName,
-                groupKind: mat.sourceGroup,
-                sender: mat.sharedBy,
-                timestamp: mat.timestamp
-            ))
-        }
-        if !rebuiltFeed.isEmpty {
-            result.feedItems = rebuiltFeed
-        }
-
-        result.stats.providerUsed = provider.displayName
-        result.stats.lastAnalyzedAt = Date()
-        return result
+        return "General"
     }
 }
+
+#if canImport(FoundationModels)
+@available(macOS 26.0, iOS 26.0, *)
+@Generable
+private struct SummarizedCard {
+    @Guide(description: "Concise 4 to 9 word action-oriented heading summarizing the main point.")
+    var title: String
+
+    @Guide(description: "One short sentence summarizing key details or instructions.")
+    var summary: String
+
+    @Guide(description: "1 to 2 word course code or short tag like TCS 101, DBMS, Exam, or General.")
+    var subject: String
+
+    @Guide(description: "Set strictly to 'strict' if the tone is urgent, mandatory, firm, exam-related, or warns of consequences; otherwise 'normal'.")
+    var tone: String
+}
+#endif
