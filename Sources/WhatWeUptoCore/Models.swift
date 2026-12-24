@@ -82,15 +82,56 @@ public enum FeedItemKind: String, Codable, Sendable, CaseIterable, Identifiable 
     }
 }
 
+public enum MessageTone: String, Codable, Sendable {
+    case strict
+    case normal
+}
+
+public struct DateChangeEntry: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { "\(previousDueText)->\(newDueText)-\(Int(changedAt.timeIntervalSince1970))" }
+    public let previousDueText: String
+    public let newDueText: String
+    public let changedAt: Date
+    public let reason: String
+
+    public init(previousDueText: String, newDueText: String, changedAt: Date, reason: String) {
+        self.previousDueText = previousDueText
+        self.newDueText = newDueText
+        self.changedAt = changedAt
+        self.reason = reason
+    }
+}
+
+public struct RelatedMessageEntry: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { "\(Int(timestamp.timeIntervalSince1970))-\(sender)-\(text.prefix(24))" }
+    public let sender: String
+    public let text: String
+    public let timestamp: Date
+    public let isReminder: Bool
+
+    public init(sender: String, text: String, timestamp: Date, isReminder: Bool = true) {
+        self.sender = sender
+        self.text = text
+        self.timestamp = timestamp
+        self.isReminder = isReminder
+    }
+}
+
 public struct FeedItem: Codable, Sendable, Identifiable, Hashable {
     public let id: String
     public var kind: FeedItemKind
     public var title: String
     public var details: String
+    public var fullMessage: String?
     public var subject: String
     public var priority: Priority
+    public var tone: MessageTone?
     public var dueText: String?
     public var dueDate: Date?
+    public var dueBasis: String?
+    public var dateHistory: [DateChangeEntry]?
+    public var relatedMessages: [RelatedMessageEntry]?
+    public var reminderCount: Int?
     public var urlOrAttachment: String?
     public var groupName: String
     public var groupKind: GroupKind
@@ -99,15 +140,28 @@ public struct FeedItem: Codable, Sendable, Identifiable, Hashable {
     public var isRead: Bool
     public var readAt: Date?
 
+    public var isImportantSection: Bool {
+        if let tone {
+            return tone == .strict
+        }
+        return priority == .critical || priority == .high
+    }
+
     public init(
         id: String,
         kind: FeedItemKind,
         title: String,
         details: String = "",
+        fullMessage: String? = nil,
         subject: String = "General",
         priority: Priority = .medium,
+        tone: MessageTone? = nil,
         dueText: String? = nil,
         dueDate: Date? = nil,
+        dueBasis: String? = nil,
+        dateHistory: [DateChangeEntry]? = nil,
+        relatedMessages: [RelatedMessageEntry]? = nil,
+        reminderCount: Int? = nil,
         urlOrAttachment: String? = nil,
         groupName: String = "Class Group",
         groupKind: GroupKind = .official,
@@ -120,10 +174,16 @@ public struct FeedItem: Codable, Sendable, Identifiable, Hashable {
         self.kind = kind
         self.title = title
         self.details = details
+        self.fullMessage = fullMessage
         self.subject = subject
         self.priority = priority
+        self.tone = tone
         self.dueText = dueText
         self.dueDate = dueDate
+        self.dueBasis = dueBasis
+        self.dateHistory = dateHistory
+        self.relatedMessages = relatedMessages
+        self.reminderCount = reminderCount
         self.urlOrAttachment = urlOrAttachment
         self.groupName = groupName
         self.groupKind = groupKind
