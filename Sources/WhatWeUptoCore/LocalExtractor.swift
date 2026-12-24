@@ -42,8 +42,10 @@ public struct LocalExtractor: Sendable {
                     kind: .material,
                     title: title,
                     details: note,
+                    fullMessage: text,
                     subject: subject,
                     priority: .medium,
+                    tone: .normal,
                     urlOrAttachment: url,
                     groupName: msg.groupName,
                     groupKind: msg.group,
@@ -72,8 +74,10 @@ public struct LocalExtractor: Sendable {
                     kind: .material,
                     title: file,
                     details: note,
+                    fullMessage: text,
                     subject: subject,
                     priority: .medium,
+                    tone: .normal,
                     urlOrAttachment: file,
                     groupName: msg.groupName,
                     groupKind: msg.group,
@@ -83,13 +87,14 @@ public struct LocalExtractor: Sendable {
             }
 
             // 2. Deadlines extraction
+            let tone = detectTone(text, lower: lower)
             let dueInfo = extractDueDate(from: text, relativeTo: msg.timestamp)
             if isDeadlineMessage(lower, hasResolvedDate: dueInfo.date != nil) {
                 let category = detectDeadlineCategory(lower)
-                let priority = detectPriority(lower, group: msg.group, isDeadline: true)
-                let title = buildCleanTitle(text, prefixHint: subject == "General" ? nil : subject)
+                let priority = detectPriority(lower, tone: tone, isDeadline: true)
+                let title = buildCleanTitle(text, attachments: msg.attachments, prefixHint: nil)
                 let dlID = "dl-\(stableKey("\(subject)|\(category)|\(dueInfo.dueText)|\(title.prefix(32))"))"
-                let excerpt = compactSummary(text, maxLength: 180)
+                let excerpt = compactSummary(cleanMessageBody(text), maxLength: 180)
                 deadlines.append(DeadlineItem(
                     id: dlID,
                     title: title,
@@ -106,10 +111,14 @@ public struct LocalExtractor: Sendable {
                     kind: .deadline,
                     title: title,
                     details: excerpt,
+                    fullMessage: text,
                     subject: subject,
                     priority: priority,
-                    dueText: dueInfo.dueText,
+                    tone: tone,
+                    dueText: dueInfo.date != nil ? dueInfo.dueText : nil,
                     dueDate: dueInfo.date,
+                    dueBasis: dueInfo.basis,
+                    urlOrAttachment: msg.attachments.first ?? msg.urls.first,
                     groupName: msg.groupName,
                     groupKind: msg.group,
                     sender: msg.sender,
@@ -120,11 +129,11 @@ public struct LocalExtractor: Sendable {
 
             // 3. To-Do extraction
             if isTodoMessage(lower) {
-                let priority = detectPriority(lower, group: msg.group, isDeadline: false)
+                let priority = detectPriority(lower, tone: tone, isDeadline: false)
                 let iso = dueInfo.date.map { ISO8601DateFormatter().string(from: $0) }
-                let title = buildCleanTitle(text, prefixHint: subject == "General" ? nil : subject)
+                let title = buildCleanTitle(text, attachments: msg.attachments, prefixHint: nil)
                 let todoID = "todo-\(stableKey("\(subject)|\(title.prefix(40))"))"
-                let details = compactSummary(text, maxLength: 180)
+                let details = compactSummary(cleanMessageBody(text), maxLength: 180)
                 todos.append(TodoItem(
                     id: todoID,
                     title: title,
@@ -143,10 +152,14 @@ public struct LocalExtractor: Sendable {
                         kind: .todo,
                         title: title,
                         details: details,
+                        fullMessage: text,
                         subject: subject,
                         priority: priority,
+                        tone: tone,
                         dueText: dueInfo.date != nil ? dueInfo.dueText : nil,
                         dueDate: dueInfo.date,
+                        dueBasis: dueInfo.basis,
+                        urlOrAttachment: msg.attachments.first ?? msg.urls.first,
                         groupName: msg.groupName,
                         groupKind: msg.group,
                         sender: msg.sender,
@@ -159,9 +172,10 @@ public struct LocalExtractor: Sendable {
             // 4. Updates Menu extraction
             if isUpdateMessage(lower, group: msg.group, hasAttachments: !msg.attachments.isEmpty) {
                 let category = detectUpdateCategory(lower)
-                let title = buildCleanTitle(text, prefixHint: category)
+                let title = buildCleanTitle(text, attachments: msg.attachments, prefixHint: nil)
                 let updID = "upd-\(stableKey("\(category)|\(subject)|\(title.prefix(36))"))"
-                let summary = compactSummary(text, maxLength: 220)
+                let summary = compactSummary(cleanMessageBody(text), maxLength: 220)
+                let priority = detectPriority(lower, tone: tone, isDeadline: false)
                 updates.append(ClassUpdate(
                     id: updID,
                     title: title,
@@ -171,7 +185,7 @@ public struct LocalExtractor: Sendable {
                     sourceGroup: msg.group,
                     sender: msg.sender,
                     timestamp: msg.timestamp,
-                    isImportant: msg.group == .official || item.score >= 5
+                    isImportant: tone == .strict
                 ))
                 if !messageCreatedDeadlineOrTodo {
                     feedItems.append(FeedItem(
@@ -179,8 +193,14 @@ public struct LocalExtractor: Sendable {
                         kind: .update,
                         title: title,
                         details: summary,
+                        fullMessage: text,
                         subject: subject,
-                        priority: msg.group == .official ? .high : .medium,
+                        priority: priority,
+                        tone: tone,
+                        dueText: dueInfo.date != nil ? dueInfo.dueText : nil,
+                        dueDate: dueInfo.date,
+                        dueBasis: dueInfo.basis,
+                        urlOrAttachment: msg.attachments.first ?? msg.urls.first,
                         groupName: msg.groupName,
                         groupKind: msg.group,
                         sender: msg.sender,
@@ -206,10 +226,7 @@ public struct LocalExtractor: Sendable {
         )
 
         return AnalysisReport(
-            feedItems: deduplicateFeedItems(feedItems).sorted {
-                if $0.priority != $1.priority { return $0.priority > $1.priority }
-                return $0.timestamp > $1.timestamp
-            },
+            feedItems: EventConsolidator().consolidate(deduplicateFeedItems(feedItems)),
             todos: deduplicateTodos(todos).sorted { $0.priority > $1.priority },
             deadlines: deduplicateDeadlines(deadlines).sorted {
                 ($0.dueDate ?? .distantFuture) < ($1.dueDate ?? .distantFuture)
@@ -346,54 +363,57 @@ public struct LocalExtractor: Sendable {
         return "Notice"
     }
 
-    private func detectPriority(_ lower: String, group: GroupKind, isDeadline: Bool) -> Priority {
-        if lower.contains("urgent") || lower.contains("mandatory") || lower.contains("today") || lower.contains("tonight") || lower.contains("endsem") || lower.contains("midsem") || lower.contains("cancelled") {
-            return .critical
+    public func detectTone(_ text: String, lower: String) -> MessageTone {
+        let strictCues = [
+            "mandatory", "compulsory", "strictly", "directed to", "required to",
+            "must submit", "must attend", "must report", "must bring", "must complete",
+            "no extension", "no sheets will be", "will not be accepted", "not be entertained",
+            "final reminder", "last chance", "last date", "close this form",
+            "marks will be deducted", "zero marks", "warning", "failing which",
+            "debarred", "disqualified", "urgent", "immediately", "asap",
+            "be on time", "strict action", "cancelled", "canceled", "postponed",
+            "midsem", "endsem", "mid-term", "end-term", "practical exam", "admit card", "hall ticket"
+        ]
+        if strictCues.contains(where: { lower.contains($0) }) {
+            return .strict
         }
-        if isDeadline || lower.contains("tomorrow") || lower.contains("deadline") || group == .official {
-            return .high
+        // Check forceful all-caps words (e.g. MANDATORY, URGENT, REQUIRED, STRICTLY, COMPULSORY, FINAL)
+        let loudWords = ["MANDATORY", "URGENT", "STRICTLY", "COMPULSORY", "REQUIRED", "FINAL", "DIRECTED", "ATTENTION", "WARNING"]
+        if loudWords.contains(where: { text.contains($0) }) {
+            return .strict
         }
-        return .medium
+        if text.contains("!!") {
+            return .strict
+        }
+        return .normal
     }
 
-    public func extractDueDate(from text: String, relativeTo referenceDate: Date) -> (dueText: String, date: Date?) {
+    private func detectPriority(_ lower: String, tone: MessageTone, isDeadline: Bool) -> Priority {
+        if tone == .strict {
+            if lower.contains("urgent") || lower.contains("mandatory") || lower.contains("strictly") || lower.contains("last chance") || lower.contains("final reminder") || lower.contains("no sheets will be") || lower.contains("will not be accepted") || lower.contains("endsem") || lower.contains("midsem") || lower.contains("cancelled") || lower.contains("debarred") {
+                return .critical
+            }
+            return .high
+        }
+        return isDeadline ? .medium : .low
+    }
+
+    public func extractDueDate(from text: String, relativeTo referenceDate: Date) -> (dueText: String, date: Date?, basis: String?) {
         let lower = text.lowercased()
         let cal = Calendar.current
+        let sentLabel = formatShortDate(referenceDate)
 
-        // 1) Explicit date like "15 Dec" or "15th December" (check explicit dates BEFORE relative words)
-        let monthPattern = #"\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b"#
-        if let regex = try? NSRegularExpression(pattern: monthPattern, options: .caseInsensitive) {
-            let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            if let match = regex.firstMatch(in: text, range: range),
-               let fullRange = Range(match.range, in: text),
-               let dayRange = Range(match.range(at: 1), in: text),
-               let monRange = Range(match.range(at: 2), in: text) {
-                let snippet = String(text[fullRange])
-                let day = Int(text[dayRange]) ?? 1
-                let mon = monthNumber(String(text[monRange]))
-                var comps = cal.dateComponents([.year], from: referenceDate)
-                comps.month = mon
-                comps.day = day
-                comps.hour = 23
-                comps.minute = 59
-                if let resolved = cal.date(from: comps) {
-                    return (snippet, resolved)
-                }
-                return (snippet, nil)
-            }
-        }
-
-        // 2) Slash date like 18/12 or 18/12/2026
-        let slashPattern = #"\b(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\b"#
+        // 1) Explicit slash date like 26/12/2026 or 03/12/2026 (strict valid day/month bounds)
+        let slashPattern = #"(?<![/\d])(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?(?![/\d])"#
         if let regex = try? NSRegularExpression(pattern: slashPattern) {
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
-            if let match = regex.firstMatch(in: text, range: range),
-               let fullRange = Range(match.range, in: text),
-               let dRange = Range(match.range(at: 1), in: text),
-               let mRange = Range(match.range(at: 2), in: text) {
-                let snippet = String(text[fullRange])
-                let day = Int(text[dRange]) ?? 1
-                let month = Int(text[mRange]) ?? 1
+            for match in regex.matches(in: text, range: range) {
+                guard let dRange = Range(match.range(at: 1), in: text),
+                      let mRange = Range(match.range(at: 2), in: text),
+                      let day = Int(text[dRange]),
+                      let month = Int(text[mRange]),
+                      (1...31).contains(day),
+                      (1...12).contains(month) else { continue }
                 var comps = cal.dateComponents([.year], from: referenceDate)
                 if match.range(at: 3).location != NSNotFound, let yRange = Range(match.range(at: 3), in: text) {
                     let yVal = Int(text[yRange]) ?? (comps.year ?? 2026)
@@ -403,32 +423,74 @@ public struct LocalExtractor: Sendable {
                 comps.day = day
                 comps.hour = 23
                 comps.minute = 59
-                return (snippet, cal.date(from: comps))
+                if let resolved = cal.date(from: comps) {
+                    return (formatShortDate(resolved), resolved, nil)
+                }
             }
         }
 
-        // 3) Relative days
-        if lower.contains("tonight") || lower.contains("today") {
-            let eod = cal.date(bySettingHour: 23, minute: 59, second: 0, of: referenceDate)
-            return (lower.contains("tonight") ? "Tonight" : "Today", eod)
-        }
-        if lower.contains("tomorrow") {
-            let tomorrow = cal.date(byAdding: .day, value: 1, to: referenceDate) ?? referenceDate
-            let eod = cal.date(bySettingHour: 23, minute: 59, second: 0, of: tomorrow)
-            return ("Tomorrow", eod)
+        // 2) Explicit month-name date like "12 December 2026" or "7 Dec"
+        // Strict full/abbreviated month names (never matches words like "2 decisions")
+        let monthPattern = #"\b(\d{1,2})(?:st|nd|rd|th)?\s+(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|august|aug|september|sept|sep|october|oct|november|nov|december|dec)(?:\s+(\d{4}))?\b"#
+        if let regex = try? NSRegularExpression(pattern: monthPattern, options: .caseInsensitive) {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            for match in regex.matches(in: text, range: range) {
+                guard let dayRange = Range(match.range(at: 1), in: text),
+                      let monRange = Range(match.range(at: 2), in: text),
+                      let day = Int(text[dayRange]),
+                      (1...31).contains(day) else { continue }
+                let mon = monthNumber(String(text[monRange]))
+                var comps = cal.dateComponents([.year], from: referenceDate)
+                if match.range(at: 3).location != NSNotFound, let yRange = Range(match.range(at: 3), in: text), let year = Int(text[yRange]) {
+                    comps.year = year
+                }
+                comps.month = mon
+                comps.day = day
+                comps.hour = 23
+                comps.minute = 59
+                if let resolved = cal.date(from: comps) {
+                    return (formatShortDate(resolved), resolved, nil)
+                }
+            }
         }
 
-        // 4) Weekday match
+        // 3) Relative days — ALWAYS resolved relative to when the message was SENT (`referenceDate`),
+        //    never relative to when the app opens or syncs.
+        if lower.contains("day after tomorrow") {
+            let target = cal.date(byAdding: .day, value: 2, to: referenceDate) ?? referenceDate
+            let eod = cal.date(bySettingHour: 23, minute: 59, second: 0, of: target) ?? target
+            return (formatShortDate(eod), eod, "From \"day after tomorrow\" (message sent \(sentLabel))")
+        }
+        if matchesWord("tomorrow", in: lower) || matchesWord("tmrw", in: lower) || matchesWord("tmr", in: lower) {
+            let target = cal.date(byAdding: .day, value: 1, to: referenceDate) ?? referenceDate
+            let eod = cal.date(bySettingHour: 23, minute: 59, second: 0, of: target) ?? target
+            let cue = matchesWord("tomorrow", in: lower) ? "tomorrow" : (matchesWord("tmrw", in: lower) ? "tmrw" : "tmr")
+            return (formatShortDate(eod), eod, "From \"\(cue)\" (message sent \(sentLabel))")
+        }
+        if matchesWord("tonight", in: lower) || matchesWord("today", in: lower) {
+            let eod = cal.date(bySettingHour: 23, minute: 59, second: 0, of: referenceDate) ?? referenceDate
+            let cue = matchesWord("tonight", in: lower) ? "tonight" : "today"
+            return (formatShortDate(eod), eod, "From \"\(cue)\" (message sent \(sentLabel))")
+        }
+
+        // 4) Weekday names resolved relative to when the message was sent
         let weekdays: [(String, Int)] = [
             ("sunday", 1), ("monday", 2), ("tuesday", 3), ("wednesday", 4),
             ("thursday", 5), ("friday", 6), ("saturday", 7)
         ]
-        for (name, targetWeekday) in weekdays where lower.contains(name) {
+        for (name, targetWeekday) in weekdays where matchesWord(name, in: lower) {
             let next = nextWeekday(targetWeekday, after: referenceDate)
-            return (name.capitalized, next)
+            return (formatShortDate(next), next, "From \"\(name.capitalized)\" (message sent \(sentLabel))")
         }
 
-        return ("Upcoming / Check message", nil)
+        return ("Upcoming / Check message", nil, nil)
+    }
+
+    private func formatShortDate(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_GB")
+        formatter.dateFormat = "d MMM yyyy"
+        return formatter.string(from: date)
     }
 
     private func nextWeekday(_ weekday: Int, after date: Date) -> Date {
@@ -458,27 +520,61 @@ public struct LocalExtractor: Sendable {
         }
     }
 
-    private func buildCleanTitle(_ text: String, prefixHint: String?) -> String {
-        let singleLine = text.replacingOccurrences(of: "\n", with: " ")
-        let withoutURLs = singleLine.replacingOccurrences(
-            of: #"https?://\S+"#,
-            with: "",
-            options: .regularExpression
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
+    private func cleanMessageBody(_ text: String) -> String {
+        var s = text
+        s = s.replacingOccurrences(of: #"\[PDF Notice:[^\]]*\]"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\[PDF Attachment:[^\]]*\]"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"<attached:[^>]*>"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"https?://\S+"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"[*_~]+"#, with: "", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
-        let base = withoutURLs.isEmpty ? singleLine : withoutURLs
-        let sentences = base
-            .components(separatedBy: CharacterSet(charactersIn: ".!?"))
+    private func buildCleanTitle(_ text: String, attachments: [String] = [], prefixHint: String?) -> String {
+        var base = cleanMessageBody(text)
+        // Strip leading boilerplate greetings/labels so the heading gets right to the point
+        let leadPatterns = [
+            #"^(?i)(reminder|urgent|important\s+notice|notice|update|announcement|attention)\s*[!:\-–—]*\s*"#,
+            #"^(?i)regarding\s+[^,:\n]{1,30}[,:\-–—]*\s*"#,
+            #"^(?i)(dear\s+(students|all|everyone|class)|good\s+(morning|afternoon|evening)|hi\s+(everyone|all|class)|hello\s+(everyone|all|class)|hey\s+guys)\s*[,!:\-–—]*\s*"#,
+            #"^(?i)(all\s+students\s+are\s+(hereby\s+)?(informed|directed|requested)\s+(that|to)\s+)"#,
+            #"^(?i)(you\s+are\s+(hereby\s+)?(informed|directed|requested)\s+(that|to)\s+)"#,
+            #"^(?i)(this\s+is\s+to\s+inform\s+you\s+(that\s+)?)"#,
+            #"^(?i)(if\s+anyone\s+hasn'?t\s+)"#
+        ]
+        for _ in 0..<3 {
+            var changed = false
+            for pat in leadPatterns {
+                if let range = base.range(of: pat, options: .regularExpression), range.lowerBound == base.startIndex {
+                    let remainder = String(base[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if remainder.count >= 12 {
+                        base = remainder
+                        changed = true
+                    }
+                }
+            }
+            if !changed { break }
+        }
+
+        if base.isEmpty, let firstFile = attachments.first, !firstFile.isEmpty {
+            base = firstFile
+        }
+
+        // Take the first meaningful clause without breaking on ".pdf" or abbreviations
+        let sentenceParts = base
+            .replacingOccurrences(of: #"([.!?])\s+(?=[A-Z0-9])"#, with: "$1\n", options: .regularExpression)
+            .components(separatedBy: "\n")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+            .filter { $0.count >= 8 }
 
-        let greetingPrefixes = ["good morning", "good afternoon", "good evening", "hi everyone", "hello everyone", "hey guys", "hi class", "hello class", "update"]
-        let chosen = sentences.first { sentence in
-            let low = sentence.lowercased()
-            return !greetingPrefixes.contains(where: { low == $0 || low.hasPrefix("\($0) ") }) || sentences.count == 1
-        } ?? sentences.first ?? base
+        var chosen = sentenceParts.first ?? base
+        if chosen.isEmpty { chosen = base }
+        if let first = chosen.first, first.isLowercase {
+            chosen = first.uppercased() + chosen.dropFirst()
+        }
 
-        let clipped = compactSummary(chosen, maxLength: 76)
+        let clipped = compactSummary(chosen, maxLength: 64)
         if let prefix = prefixHint, !clipped.lowercased().contains(prefix.lowercased()) {
             return "[\(prefix)] \(clipped)"
         }
@@ -490,8 +586,13 @@ public struct LocalExtractor: Sendable {
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.count <= maxLength { return cleaned }
-        let idx = cleaned.index(cleaned.startIndex, offsetBy: max(0, maxLength - 3))
-        return String(cleaned[..<idx]) + "..."
+        let limitIdx = cleaned.index(cleaned.startIndex, offsetBy: max(0, maxLength - 1))
+        let prefix = String(cleaned[..<limitIdx])
+        // Cut on word boundary so headings never end mid-word like "PME-1…"
+        if let lastSpace = prefix.lastIndex(of: " "), prefix.distance(from: prefix.startIndex, to: lastSpace) > maxLength / 2 {
+            return String(prefix[..<lastSpace]).trimmingCharacters(in: CharacterSet(charactersIn: " ,;:-–—")) + "…"
+        }
+        return prefix.trimmingCharacters(in: .whitespacesAndNewlines) + "…"
     }
 
     private func deduplicateTodos(_ items: [TodoItem]) -> [TodoItem] {
